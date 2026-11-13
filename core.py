@@ -1,9 +1,7 @@
 import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
 
-from pyexpat.errors import messages
-
-try:    #交互体验初始化，无意义，只是为一些操作系统配置特殊字符
+try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
     readline.parse_and_bind('set bind-tty-special-chars off')
     readline.parse_and_bind('set input-meta on')
@@ -15,13 +13,13 @@ except ImportError:
 from anthropic import Anthropic     #引用Anthropic兼容格式
 from dotenv import load_dotenv  #引用这个为了解析.env文件
 
-load_dotenv(override=True) #强制加载并使用.env文件里面的url和模型
+load_dotenv(override=True)    #强制加载并使用.env文件里面的url和模型
 
-if os.getenv("ANTHROPIC_BASE_URL"):     #判断url有没有，并填入相应的key
+if os.getenv("ANTHROPIC_BASE_URL"):     #判断url有没有，并删除ANTHROPIC_AUTH_TOKEN，防止认证变量冲突
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
-client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者和模型id，方便下文调用
-MODEL = os.envion["MODEL_ID"]
+client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
+MODEL = os.environ["MODEL_ID"]      #定义模型名
 
 ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用bash
     "Windows: the bash tool runs through cmd.exe; use cmd.exe syntax, not Unix "
@@ -30,7 +28,7 @@ ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用b
     else "Unix-like: the bash tool runs the system shell"
 )
 SYSTEM = ( #系统提示词，最初给模型的
-    f"You are a coding agent at {os.getcwd()}. Environment: {ENVIRONMENT_PROMPT}"
+    f"You are a coding agent at {os.getcwd()}. Environment: {ENVIRONMENT_PROMPT}. "
     "Use bash to solve tasks. Act, don't explain."
 )
 
@@ -56,7 +54,7 @@ def run_bash(command: str) -> str: #其实就是run_bash(command)
         out = (r.stdout + r.stderr).strip()
         #此时更好的写法为：
         #if r.returncode != 0:
-        #   err = (r.err or r.stdout).strip()
+        #   err = (r.stderr or r.stdout).strip()
         #   return f"Error (exit: {r.returncode}): {err}"
         #out = r.stdout.strip()
         #下面的只是代表python运行错误，在bash里面可能运行错误但是回复正确
@@ -67,7 +65,7 @@ def run_bash(command: str) -> str: #其实就是run_bash(command)
         return f"Error: {e}" #系统或文件报错处理
 
 #The Loop
-def agent_loop(message: list):
+def agent_loop(messages: list):
     while True:
         response = client.messages.create(
             model=MODEL, system=SYSTEM, messages=messages,
@@ -87,7 +85,7 @@ def agent_loop(message: list):
         #在这里调用工具，并拿到结果
         results = []
         for block in tool_calls:
-            print(f"\o33[33m$ {block.input['command']}\033[0m")
+            print(f"\033[33m$ {block.input['command']}\033[0m")
             output = run_bash(block.input['command'])
             print(output[:200])
             results.append(
@@ -99,7 +97,7 @@ def agent_loop(message: list):
 
 #程序入口
 if __name__ == "__main__":
-    print("Enter a question, press Enter to send.\n")
+    print("Enter a question, press Enter to send.")
 
     history = [] #会话历史
     while True:
