@@ -95,3 +95,26 @@ def agent_loop(message: list):
             )
 
         #把结果放回去，继续循环
+        messages.append({"role": "user", "content": results})
+
+#程序入口
+if __name__ == "__main__":
+    print("Enter a question, press Enter to send.\n")
+
+    history = [] #会话历史
+    while True:
+        try:
+            query = input("> ")
+        except(EOFError, KeyboardInterrupt):
+            break
+        #在这里把用户的第一句话注入
+        history.append({"role": "user", "content": query})
+        #开始循环
+        agent_loop(history)
+        #循环完成之后把输出信息输出
+        response_content = history[-1]["content"]   #这里输出最后一次输出因为最后一次没有调用工具
+        if isinstance(response_content, list):  #这里是因为模型的输出应为列表而不是字符串，防止打印出用户说的话
+            for block in response_content:
+                if getattr(block, "type", None) == "text":  #这里判断block的type类型，若为text就输出
+                    print(block.text)
+        print()     #换个行
