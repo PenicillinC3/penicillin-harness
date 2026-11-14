@@ -1,5 +1,6 @@
 import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
+from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -18,6 +19,7 @@ load_dotenv(override=True)    #强制加载并使用.env文件里面的url和模
 if os.getenv("ANTHROPIC_BASE_URL"):     #判断url有没有，并删除ANTHROPIC_AUTH_TOKEN，防止认证变量冲突
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
+WORKDIR = Path.cwd()    #规范化路径，使模型不跑出工作区外
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
 MODEL = os.environ["MODEL_ID"]      #定义模型名
 
@@ -28,7 +30,7 @@ ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用b
     else "Unix-like: the bash tool runs the system shell"
 )
 SYSTEM = ( #系统提示词，最初给模型的
-    f"You are a coding agent at {os.getcwd()}. Environment: {ENVIRONMENT_PROMPT}. "
+    f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
     "Use bash to solve tasks. Act, don't explain."
 )
 
@@ -49,20 +51,40 @@ def run_bash(command: str) -> str: #其实就是run_bash(command)
     if any(d in command for d in dangerous):
         return "!Dangerously! Permission denied."
     try:
-        r = subprocess.run(command, shell=True, cwd=os.getcwd(),
+        r = subprocess.run(command, shell=True, cwd=WORKDIR,
                            capture_output=True, text=True, errors="replace", timeout=120)
-        out = (r.stdout + r.stderr).strip()
-        #此时更好的写法为：
-        #if r.returncode != 0:
-        #   err = (r.stderr or r.stdout).strip()
-        #   return f"Error (exit: {r.returncode}): {err}"
-        #out = r.stdout.strip()
+        if r.returncode != 0:
+           err = (r.stderr or r.stdout).strip()
+           return f"Error (exit: {r.returncode}): {err}"
+        out = r.stdout.strip()
         #下面的只是代表python运行错误，在bash里面可能运行错误但是回复正确
         return out[:50000] if out else "(No output)"
     except subprocess.TimeoutExpired:
         return "Timed out(120s)" #超时报错处理
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}" #系统或文件报错处理
+
+#新增几个工具，给几个手
+
+#前置，安全措施
+def safe_path(p: str) -> Path:    #确保模型的动作不会超出工作区
+    path = (WORKDIR / p).resolve()      #规范化绝对路径，得到真实路径
+    if not path.is_relative_to(WORKDIR): 
+        raise ValueError(f"{p} is not a relative path")
+    return path
+
+#读文件
+def run_read(path: str, limit: int | None = None) -> str: #传进来路径和限制行数
+    try:
+        lines = safe_path(path).read_text(encoding="utf-8").splitlines() #在这里读文本
+        #.splitlines()使多行文本以list格式存储，便于模型阅读
+        if limit and limit < len(lines):    #防止撑爆上下文
+            lines = lines[:limit] + [f"...({len(lines) - limit} more lines)"]
+        return "\n".join(lines) #拼接为字符串
+    except Exception as e:
+        return f"Error: {e}"
+
+
 
 #The Loop
 def agent_loop(messages: list):
