@@ -34,16 +34,7 @@ SYSTEM = ( #系统提示词，最初给模型的
     "Use bash to solve tasks. Act, don't explain."
 )
 
-TOOLS = [{  #这个也是输入给模型的，告诉它有什么工具可以用
-    "name": "bash",
-    "description": "Run a shell command. Use for file operations, git, package management, etc.",
-    #TOOL的描述并非装饰，对模型的能力有一定影响
-    "input_schema": { #告诉模型工具的参数结构，生成内容块时，按照这个生成
-        "type": "object" ,
-        "properties": {"command": {"type": "string"}},
-        "required": ["command"],
-    },
-}]
+
 
 #正式的工具调用，真的跑bash在这里
 def run_bash(command: str) -> str: #其实就是run_bash(command)
@@ -84,6 +75,66 @@ def run_read(path: str, limit: int | None = None) -> str: #传进来路径和限
     except Exception as e:
         return f"Error: {e}"
 
+#创建文件
+def run_write(path: str, content: str) -> str:
+    try:
+        file_path = safe_path(path)
+        file_path.parent.mkdir(parents=True, exist_ok=True) #写文件之前先创建父目录，若已存在就pass
+        file_path.write_text(content, encoding="utf-8")   #在这里创建文件
+        return f"Wrote {len(content)} bytes to {path}"  #返回工具调用结果
+    except Exception as e:
+        return f"Error: {e}"
+
+#编辑文件
+def run_edit(path: str, old_content: str, new_content: str) -> str:
+    try:
+        file_path = safe_path(path)
+        text = file_path.read_text(encoding="utf-8")
+        if old_content not in text:
+            return f"Error: {old_content} not in {path}"
+        file_path.write_text(text.replace(old_content, new_content, 1), encoding="utf-8")
+        #.write_text()是把文件的字符全量替换
+        #上面的.replace()中的1是代表只替换第一个找到的字符而不是替换所有找到的
+        return f"Edited {path}"
+    except Exception as e:
+        return f"Error: {e}"
+
+#run_glob()用来在工作区中查找文件
+def run_glob(pattern: str) -> str:
+    import glob as g
+    try:
+        matches = sorted({
+            match for match in g.glob(pattern, root_dir=WORKDIR, recursive=True)
+            #从根目录开始查找并sort，pattern可以让模型传来的通配符生效
+            if (WORKDIR / match).resolve().is_relative_to(WORKDIR)
+        })
+        shown = matches[:200] #把匹配结果写进shown里面
+        if len(matches) > 200:
+            shown.append("... (more matches omitted; narrow the pattern)")
+        return "\n".join(shown) if shown else "(No matches)"
+    except Exception as e:
+        return f"Error: {e}"
+
+#TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
+TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
+    {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
+    #TOOL的描述并非装饰，对模型的能力有一定影响
+    "input_schema": { #告诉模型工具的参数结构，生成内容块时，按照这个生成
+    "type": "object" ,"properties": {"command": {"type": "string"}},"required": ["command"],},},
+    {"name": "read_file", "description": "Read file contents.",
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
+    {"name": "write_file", "description": "Write content to a file.",
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
+    {"name": "edit_file", "description": "Replace exact text in a file once.",
+     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
+    {"name": "glob", "description": "Find files matching a glob pattern; ** matches recursively.",
+     "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+]
+
+#工具分发
+TOOL_HANDLERS = {
+    "bash": run_bash, "read_file": run_read, "write_file": run_write, "edit_file": run_edit, "glob": run_glob,
+}
 
 #The Loop
 def agent_loop(messages: list):
@@ -106,8 +157,10 @@ def agent_loop(messages: list):
         #在这里调用工具，并拿到结果
         results = []
         for block in tool_calls:
-            print(f"\033[33m$ {block.input['command']}\033[0m")
-            output = run_bash(block.input['command'])
+            print(f"\033[33m$ {block.name}\033[0m")
+            #原来只有一个bash，现在要获取工具名再调用
+            handler = TOOL_HANDLERS.get(block.name)
+            output = handler(**block.input)
             print(output[:200])
             results.append(
                 {"type": "tool_result", "tool_use_id": block.id, "content": output}
@@ -122,7 +175,7 @@ if __name__ == "__main__":
 
     history = [] #会话历史
     while True:
-        try:
+        try:    #输入框
             query = input("> ")
         except(EOFError, KeyboardInterrupt):
             break
