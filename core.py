@@ -1,6 +1,7 @@
 import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
+import re   #正则表达式，用来在下面约束模型
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -19,7 +20,7 @@ load_dotenv(override=True)    #强制加载并使用.env文件里面的url和模
 if os.getenv("ANTHROPIC_BASE_URL"):     #判断url有没有，并删除ANTHROPIC_AUTH_TOKEN，防止认证变量冲突
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
-WORKDIR = Path.cwd()    #规范化路径，使模型不跑出工作区外
+WORKDIR = Path.cwd()    #规范化路径，方便下面使模型不跑出工作区外
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
 MODEL = os.environ["MODEL_ID"]      #定义模型名
 
@@ -37,7 +38,7 @@ SYSTEM = ( #系统提示词，最初给模型的
 
 
 #正式的工具调用，真的跑bash在这里
-def run_bash(command: str) -> str: #其实就是run_bash(command)
+def run_bash(command: str) -> str:
     dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
     if any(d in command for d in dangerous):
         return "!Dangerously! Permission denied."
@@ -57,7 +58,7 @@ def run_bash(command: str) -> str: #其实就是run_bash(command)
 
 #新增几个工具，给几个手
 
-#前置，安全措施
+#前置，规范化路径&不越界
 def safe_path(p: str) -> Path:    #确保模型的动作不会超出工作区
     path = (WORKDIR / p).resolve()      #规范化绝对路径，得到真实路径
     if not path.is_relative_to(WORKDIR): 
@@ -81,7 +82,7 @@ def run_write(path: str, content: str) -> str:
         file_path = safe_path(path)
         file_path.parent.mkdir(parents=True, exist_ok=True) #写文件之前先创建父目录，若已存在就pass
         file_path.write_text(content, encoding="utf-8")   #在这里创建文件
-        return f"Wrote {len(content)} bytes to {path}"  #返回工具调用结果
+        return f"Wrote {len(content)} chars to {path}"  #返回工具调用结果
     except Exception as e:
         return f"Error: {e}"
 
@@ -136,7 +137,21 @@ TOOL_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write, "edit_file": run_edit, "glob": run_glob,
 }
 
-#The Loop
+#Permission判断
+
+#第一层，永远禁止的：
+DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"]
+
+def check_deny_list(command: str) -> str | None:
+    for pattern in DENY_LIST:
+        if pattern in command:
+            return f"Blocked: '{pattern}' is on the deny list."
+    return None
+
+#第二层，需要用户审批的：
+DESTRUCTIVE_COMMAND_WORD = re.compile(r"")
+
+#The Loop (CORE)
 def agent_loop(messages: list):
     while True:
         response = client.messages.create(
