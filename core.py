@@ -39,9 +39,6 @@ SYSTEM = ( #系统提示词，最初给模型的
 
 #正式的工具调用，真的跑bash在这里
 def run_bash(command: str) -> str:
-    dangerous = ["rm -rf /", "sudo", "shutdown", "reboot", "> /dev/"]
-    if any(d in command for d in dangerous):
-        return "!Dangerously! Permission denied."
     try:
         r = subprocess.run(command, shell=True, cwd=WORKDIR,
                            capture_output=True, text=True, errors="replace", timeout=120)
@@ -148,8 +145,62 @@ def check_deny_list(command: str) -> str | None:
             return f"Blocked: '{pattern}' is on the deny list."
     return None
 
-#第二层，需要用户审批的：
-DESTRUCTIVE_COMMAND_WORD = re.compile(r"")
+#第二层，还是文本匹配：
+DESTRUCTIVE_COMMAND_WORD = re.compile(
+    r"(?i)(?:^|[;&|()\n])\s*(?:rm|del)(?=\s|$|[;&\()])"
+    #r"" 让python不转义
+    #(?i) 忽略大小写
+    #(?:在这里开始匹配行首：^或者中括号里面的内容[;&|()\n])
+    #\s*匹配一个或多个空白字符
+    #(?:rm|del)在这里匹配这两个命令
+    #最后先行断言
+)
+
+def contains_destructive_command(command: str) -> bool:
+    return bool(DESTRUCTIVE_COMMAND_WORD.search(command))  #在命令中匹配
+
+#第二层：
+PERMISSION_RULES = [
+    {"tools": ["read_file", "write_file", "edit_file",],
+     "check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
+     "message": "Writing outside workspace."},
+    {"tools": ["bash"],
+     "check": lambda args: contains_destructive_command(args.get("command")) or
+     any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
+     "message": "Potentially destructive command."},
+]
+
+#遍历规则，若有风险，返回危险文本
+def check_rules(tool_name: str, args: dict) -> str | None:
+    for rule in PERMISSION_RULES:
+        if tool_name in rule["tools"] and rule["check"](args):
+            return rule["message"]
+    return None
+
+#第三层，用户审批：
+#把工具和命令给用户，让他们审批
+def ask_user(tool_name: str, args: dict, reason: str) -> str:
+    print(f"\n\033[33m[permission] {reason}\033[0m")
+    print(f"    Tool: {tool_name}({args})")
+    choice = input(f"    Do you wish to continue? [y/N] ").strip().lower()
+    return "yes" if choice in ("y", "yes") else "deny"
+
+#整条管线
+#1.先用大致的字符串匹配和正则匹配检查命令
+#2.再向用户审批
+#3.若这些都没有，则放行
+def check_permission(block) -> bool:
+    if block.name == "bash":
+        reason = check_deny_list(block.input.get("command", ""))
+        if reason:
+            print(f"\n\033[31m[blocked] {reason}\033[0m")
+            return False
+    reason = check_rules(block.name, block.input)
+    if reason:
+        decision = ask_user(block.name, block.input, reason)
+        if decision == "deny":
+            return False
+    return True
 
 #The Loop (CORE)
 def agent_loop(messages: list):
@@ -173,6 +224,10 @@ def agent_loop(messages: list):
         results = []
         for block in tool_calls:
             print(f"\033[33m$ {block.name}\033[0m")
+            if not check_permission(block): #若没有通过检测，则向上下文添加禁止信息
+                results.append({"type": "tool_result", "tool_use_id": block.id,
+                                "content": "Permission denied."})
+                continue
             #原来只有一个bash，现在要获取工具名再调用
             handler = TOOL_HANDLERS.get(block.name)
             output = handler(**block.input)
@@ -193,6 +248,8 @@ if __name__ == "__main__":
         try:    #输入框
             query = input("> ")
         except(EOFError, KeyboardInterrupt):
+            break
+        if query.strip().lower() in ("exit", "quit"):
             break
         #在这里把用户的第一句话注入
         history.append({"role": "user", "content": query})
