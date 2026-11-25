@@ -35,8 +35,6 @@ SYSTEM = ( #系统提示词，最初给模型的
     "Use bash to solve tasks. Act, don't explain."
 )
 
-
-
 #正式的工具调用，真的跑bash在这里
 def run_bash(command: str) -> str:
     try:
@@ -97,7 +95,7 @@ def run_edit(path: str, old_content: str, new_content: str) -> str:
     except Exception as e:
         return f"Error: {e}"
 
-#run_glob()用来在工作区中查找文件
+#在工作区中查找文件
 def run_glob(pattern: str) -> str:
     import glob as g
     try:
@@ -134,18 +132,27 @@ TOOL_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write, "edit_file": run_edit, "glob": run_glob,
 }
 
-#Permission判断
+#Hooks系统，相当于对纯净loop的插件
+HOOKS = {"UserPromptSubmit": [],#
+         "PreToolUse": [],      #
+         "PostToolUse": [],     #
+         "Stop": []             #
+         }
 
-#第一层，永远禁止的：
-DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"]
+def register_hook(event: str, callback):
+    HOOKS[event].append(callback)
 
-def check_deny_list(command: str) -> str | None:
-    for pattern in DENY_LIST:
-        if pattern in command:
-            return f"Blocked: '{pattern}' is on the deny list."
+#触发hook和hook上面的工具
+def trigger_hook(event: str, *args):
+    for callback in HOOKS[event]:
+        result = callback(*args)
+        if result is not None:
+            return result
     return None
 
-#第二层，还是文本匹配：
+#Permission判断 （现已注册为hook放在loop前）
+
+DENY_LIST = ["rm -rf /", "sudo", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda"]
 DESTRUCTIVE_COMMAND_WORD = re.compile(
     r"(?i)(?:^|[;&|()\n])\s*(?:rm|del)(?=\s|$|[;&\()])"
     #r"" 让python不转义
@@ -155,52 +162,78 @@ DESTRUCTIVE_COMMAND_WORD = re.compile(
     #(?:rm|del)在这里匹配这两个命令
     #最后先行断言
 )
+DESTRUCTIVE = ["rm ", "> /etc/", "chmod 777"]
+
+def check_deny_list(command: str) -> str | None:
+    for pattern in DENY_LIST:
+        if pattern in command:
+            return f"Blocked: '{pattern}' is on the deny list."
+    return None
+
 
 def contains_destructive_command(command: str) -> bool:
     return bool(DESTRUCTIVE_COMMAND_WORD.search(command))  #在命令中匹配
 
-#第二层：
-PERMISSION_RULES = [
-    {"tools": ["read_file", "write_file", "edit_file",],
-     "check": lambda args: not (WORKDIR / args.get("path", "")).resolve().is_relative_to(WORKDIR),
-     "message": "Writing outside workspace."},
-    {"tools": ["bash"],
-     "check": lambda args: contains_destructive_command(args.get("command")) or
-     any(kw in args.get("command", "") for kw in ["rm ", "> /etc/", "chmod 777"]),
-     "message": "Potentially destructive command."},
-]
+def permission_hook(block): #就是之前权限的pass逻辑
+    #这个工具应该在调用工具之前上钩子
+    if block.name == "bash":
+        command = block.input.get("command", "")
+        #直接禁止的部分
+        for pattern in DENY_LIST:
+            if pattern in command:
+                print(f"\n\033[33mBlocked: '{pattern}' is on the deny list. \033[0m")
+                return "Permission denied."
+        #用户审批阶段（潜在危险）
+        if contains_destructive_command(command) or any(
+            kw in command for kw in DESTRUCTIVE
+        ):
+            print(f"\n\033[33mPotentially destructive command. \033[0m")
+            print(f"    Tool: {block.name}({block.input})")
+            choice = input("Do you want to continue? [y/N]: ").strip().lower().lower()
+            if choice not in ["y", "yes"]:
+                return "Permission denied by user."
+    #用户审批（越界）
+    if block.name in ("read_file", "write_file", "edit_file"):
+        path = block.input.get("path", "")
+        if not (WORKDIR / path).resolve().is_relative_to(WORKDIR):
+            print(f"\n\033[33m[permission] Access outside working directory. \033[0m")
+            print(f"    Tool: {block.name}({block.input})")
+            choice = input("Do you want to continue? [y/N]: ").strip().lower()
+            if choice not in ["y", "yes"]:
+                return "Permission denied by user."
+    return None
+    
+#使用工具前的hooks
 
-#遍历规则，若有风险，返回危险文本
-def check_rules(tool_name: str, args: dict) -> str | None:
-    for rule in PERMISSION_RULES:
-        if tool_name in rule["tools"] and rule["check"](args):
-            return rule["message"]
+#打印每一次工具调用
+def log_hook(block):
+    args_preview = str(list(block.input.values())[:2])[:60]
+    print(f"\033[90m[HOOK] {block.name}({args_preview})\033[0m")
     return None
 
-#第三层，用户审批：
-#把工具和命令给用户，让他们审批
-def ask_user(tool_name: str, args: dict, reason: str) -> str:
-    print(f"\n\033[33m[permission] {reason}\033[0m")
-    print(f"    Tool: {tool_name}({args})")
-    choice = input(f"    Do you wish to continue? [y/N] ").strip().lower()
-    return "yes" if choice in ("y", "yes") else "deny"
+#使用工具后的hooks
 
-#整条管线
-#1.先用大致的字符串匹配和正则匹配检查命令
-#2.再向用户审批
-#3.若这些都没有，则放行
-def check_permission(block) -> bool:
-    if block.name == "bash":
-        reason = check_deny_list(block.input.get("command", ""))
-        if reason:
-            print(f"\n\033[31m[blocked] {reason}\033[0m")
-            return False
-    reason = check_rules(block.name, block.input)
-    if reason:
-        decision = ask_user(block.name, block.input, reason)
-        if decision == "deny":
-            return False
-    return True
+#告知用户回复太大了
+def large_output_hook(block, output):
+    if len(str(output)) > 100000:
+        print(f"\033[33m[HOOK] Large output from {block.name}: {len(str(output))} chars\033[0m")
+    return None
+
+#loop结束后的hooks
+
+#打印有多少次工具调用
+def summary_hook(messages: list):
+    tool_count = sum(1 for m in messages
+                     for b in (m.get("content") if isinstance(m.get("content"), list) else [])
+                     if isinstance(b, dict) and b.get("type") == "tool_result")
+    print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+    return None
+
+#注册hooks
+register_hook("PreToolUse", permission_hook)
+register_hook("PreToolUse", log_hook)
+register_hook("PostToolUse", large_output_hook)
+register_hook("Stop", summary_hook)
 
 #The Loop (CORE)
 def agent_loop(messages: list):
