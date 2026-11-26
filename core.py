@@ -133,10 +133,10 @@ TOOL_HANDLERS = {
 }
 
 #Hooks系统，相当于对纯净loop的插件
-HOOKS = {"UserPromptSubmit": [],#
-         "PreToolUse": [],      #
-         "PostToolUse": [],     #
-         "Stop": []             #
+HOOKS = {"UserPromptSubmit": [],#提示词注入
+         "PreToolUse": [],      #在使用工具之前的
+         "PostToolUse": [],     #使用工具后的
+         "Stop": []             #没有调用工具之后，回答之前
          }
 
 def register_hook(event: str, callback):
@@ -169,7 +169,6 @@ def check_deny_list(command: str) -> str | None:
         if pattern in command:
             return f"Blocked: '{pattern}' is on the deny list."
     return None
-
 
 def contains_destructive_command(command: str) -> bool:
     return bool(DESTRUCTIVE_COMMAND_WORD.search(command))  #在命令中匹配
@@ -251,20 +250,24 @@ def agent_loop(messages: list):
             block for block in response.content if block.type == "tool_use"
         ]
         if not tool_calls:
+            force = trigger_hook("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": force})
+                continue
             return
 
         #在这里调用工具，并拿到结果
         results = []
         for block in tool_calls:
-            print(f"\033[33m$ {block.name}\033[0m")
-            if not check_permission(block): #若没有通过检测，则向上下文添加禁止信息
-                results.append({"type": "tool_result", "tool_use_id": block.id,
-                                "content": "Permission denied."})
+            blocked = trigger_hook("PreToolUse", block)
+            if blocked:
+                results.append({"type": "tool_result","toll_use_id": block.id,
+                                "content": str(blocked)})
                 continue
             #原来只有一个bash，现在要获取工具名再调用
             handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input)
-            print(output[:200])
+            output = handler(**block.input) if handler else f"Unknown: {block.name}"
+            trigger_hook("PostToolUse", block, output)
             results.append(
                 {"type": "tool_result", "tool_use_id": block.id, "content": output}
             )
@@ -285,13 +288,12 @@ if __name__ == "__main__":
         if query.strip().lower() in ("exit", "quit"):
             break
         #在这里把用户的第一句话注入
+        trigger_hook("UserPromptSubmit", query)
         history.append({"role": "user", "content": query})
         #开始循环
         agent_loop(history)
         #循环完成之后把输出信息输出
-        response_content = history[-1]["content"]   #这里输出最后一次输出因为最后一次没有调用工具
-        if isinstance(response_content, list):  #这里是因为模型的输出应为列表而不是字符串，防止打印出用户说的话
-            for block in response_content:
-                if getattr(block, "type", None) == "text":  #这里判断block的type类型，若为text就输出
-                    print(block.text)
+        for block in history[-1]["content"]:
+            if getattr(block, "type", None) == "text":  #这里判断block的type类型，若为text就输出
+                print(block.text)
         print()     #换个行
