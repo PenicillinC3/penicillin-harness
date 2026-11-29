@@ -2,6 +2,10 @@ import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 import re   #正则表达式，用来在下面约束模型
+import json #todolist
+import ast  #todolist
+
+from sympy import false
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -32,7 +36,8 @@ ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用b
 )
 SYSTEM = ( #系统提示词，最初给模型的
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
-    "Use bash to solve tasks. Act, don't explain."
+    "Before starting any multi-step task, use todo_write to plan your steps. "
+    "Update status as you go."
 )
 
 #正式的工具调用，真的跑bash在这里
@@ -111,6 +116,76 @@ def run_glob(pattern: str) -> str:
     except Exception as e:
         return f"Error: {e}"
 
+class TodoManager:  #任务管理器：负责管理任务，更新任务状态，向用户显示等
+    def __init__(self):
+        self.items: list[dict] = []
+    
+    def update(self, todos: list | str) -> str:    #更新检查任务状态
+        if isinstance(todos, str):
+            try:
+                todos = json.loads(todos)
+            except json.JSONDecodeError:
+                try:
+                    todos = ast.literal_eval(todos)
+                except (SyntaxError, ValueError) as e:
+                    raise ValueError("Todos must be a list or JSON array string.") from e
+        if not isinstance(todos, list):
+            raise ValueError("Todos must be a list.")
+        if len(todos) > 20:
+            raise ValueError("Max 20 todos allowed.")
+        
+        validated = []  #已完成的任务
+        in_progress_count = 0
+        for index, todo in enumerate(todos):
+            if not isinstance(todo, dict):
+                raise ValueError(f"Todos[{index}] must be an object.")
+            
+            content = str(todo.get("content", "")).strip()
+            status = str(todo.get("status", "pending")).lower()
+            if not content:
+                raise ValueError(f"Todos[{index}] must have a content.")
+            if status not in ("pending", "in_progress", "completed"):
+                raise ValueError(f"Todos[{index}] has an invalid status '{status}'.")
+            if status == "in_progress":
+                in_progress_count += 1
+            validated.append({"content": content, "status": status})
+            
+        #（单agent）一次一个任务
+        if in_progress_count > 1:
+            raise ValueError("Only one todo can be in progress at a time.")
+        
+        self.items = validated
+        return self.render()
+    
+    #标识和统计
+    def render(self) -> str:
+        if not self.items:
+            return "No todos."
+        
+        lines = []
+        for todo in self.items:
+            marker = {
+                "pending": "[ ]",
+                "in_progress": "[~]",
+                "completed": "[v]",
+            }[todo["status"]]
+            lines.append(f"{marker} {todo['content']}")
+        
+        done = sum(todo["status"] == "completed" for todo in self.items)
+        lines.append(f"\n({done}/{len(self.items)} completed)")
+        return "\n".join(lines)
+    
+TODO = TodoManager()
+
+#新工具：写todo
+def run_todo_write(todos: list | str) -> str:
+        try:
+            output = TODO.update(todos)
+        except ValueError as e:
+            return f"Error: {e}"
+        print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
+        return output
+
 #TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
 TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
@@ -122,14 +197,17 @@ TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "write_file", "description": "Write content to a file.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}},
     {"name": "edit_file", "description": "Replace exact text in a file once.",
-     "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}, "required": ["path", "old_text", "new_text"]}},
+    "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "old_content": {"type": "string"}, "new_content": {"type": "string"}}, "required": ["path", "old_content", "new_content"]}},
     {"name": "glob", "description": "Find files matching a glob pattern; ** matches recursively.",
      "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
+    {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
+     "input_schema": {"type": "object", "properties": {"todos": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {"content": {"type": "string", "minLength": 1}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}},
 ]
 
 #工具分发
 TOOL_HANDLERS = {
-    "bash": run_bash, "read_file": run_read, "write_file": run_write, "edit_file": run_edit, "glob": run_glob,
+    "bash": run_bash, "read_file": run_read, "write_file": run_write,
+    "edit_file": run_edit, "glob": run_glob, "todo_write": run_todo_write,
 }
 
 #Hooks系统，相当于对纯净loop的插件
@@ -236,6 +314,7 @@ register_hook("Stop", summary_hook)
 
 #The Loop (CORE)
 def agent_loop(messages: list):
+    rounds_since_todo = 0
     while True:
         response = client.messages.create(
             model=MODEL, system=SYSTEM, messages=messages,
@@ -258,6 +337,7 @@ def agent_loop(messages: list):
 
         #在这里调用工具，并拿到结果
         results = []
+        used_todo = False
         for block in tool_calls:
             blocked = trigger_hook("PreToolUse", block)
             if blocked:
@@ -268,10 +348,15 @@ def agent_loop(messages: list):
             handler = TOOL_HANDLERS.get(block.name)
             output = handler(**block.input) if handler else f"Unknown: {block.name}"
             trigger_hook("PostToolUse", block, output)
+            if block.name == "todo_write":
+                used_todo = True
             results.append(
                 {"type": "tool_result", "tool_use_id": block.id, "content": output}
             )
-
+        rounds_since_todo = 0 if used_todo else rounds_since_todo + 1
+        if rounds_since_todo == 3:
+            results.append({"type": "text", "text": "<reminder>Update your todos.</reminder>"})
+            rounds_since_todo = 0
         #把结果放回去，继续循环
         messages.append({"role": "user", "content": results})
 
