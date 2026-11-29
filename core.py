@@ -177,7 +177,7 @@ class TodoManager:  #任务管理器：负责管理任务，更新任务状态�
     
 TODO = TodoManager()
 
-#新工具：写todo
+#新工具：写todolist
 def run_todo_write(todos: list | str) -> str:
         try:
             output = TODO.update(todos)
