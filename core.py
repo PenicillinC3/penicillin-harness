@@ -39,6 +39,10 @@ SYSTEM = ( #系统提示词，最初给模型的
     "Before starting any multi-step task, use todo_write to plan your steps. "
     "Update status as you go."
 )
+SUB_SYSTEM = (
+    f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
+    "Complete the given task, then return a concise final answer."
+)
 
 #正式的工具调用，真的跑bash在这里
 def run_bash(command: str) -> str:
@@ -187,7 +191,8 @@ def run_todo_write(todos: list | str) -> str:
         return output
 
 #TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
-TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
+#现在是base tools了，因为subagent不需要task
+BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
     #TOOL的描述并非装饰，对模型的能力有一定影响
     "input_schema": { #告诉模型工具的参数结构，生成内容块时，按照这个生成
@@ -205,7 +210,7 @@ TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
 ]
 
 #工具分发
-TOOL_HANDLERS = {
+BASE_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write,
     "edit_file": run_edit, "glob": run_glob, "todo_write": run_todo_write,
 }
@@ -312,13 +317,98 @@ register_hook("PreToolUse", log_hook)
 register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
+#现在执行工具变为函数，使loop更加简洁
+def execute_tool(block, handlers: dict) -> str:
+    blocked = trigger_hook("PreToolUse", block)
+    if blocked:
+        return str(blocked)
+    handler = handlers.get(block.name)
+    try:
+        output = handler(**block.input) if handler else f"Unknown: {block.name}"
+    except Exception as e:
+        output = f"Error: {e}"
+        
+    trigger_hook("PostToolUse", block, output)
+    return str(output)
+
+#subagent：
+
+#先设定好subagent的工具，也就是没有TodoList和task
+SUB_TOOLS = list(BASE_TOOLS)
+SUB_HANDLERS = dict(BASE_HANDLERS)
+
+#这里写一个小工具，把subagent的回复内容以str返回来
+def extract_text(content) -> str:
+    if not isinstance(content, list):
+        return str(content)
+    return "\n".join(
+        getattr(block, "text", "")
+        for block in content
+        if getattr(block, "type", None) == "text"
+    )
+
+def run_subagent(prompt: str) -> str:
+    print(f"\033[35m[Subagent summoned]\033[0m")
+    messages = [{"role": "user", "content": prompt}]
+    
+    for _ in range(30):
+        response = client.messages.create(
+            model=MODEL,
+            system=SYSTEM,
+            messages=messages,
+            tools=TOOLS,
+            max_tokens=8000
+        )
+        messages.append({"role": "assistant", "content": response.content})
+        tool_calls = [
+            block for block in response.content if block.type == "tool_use"
+        ]
+        if not tool_calls:
+            force = trigger_hook("Stop", messages)
+            if force:
+                messages.append({"role": "user", "content": force})
+                continue
+            print(f"\033[33m[Subagent done]\033[0m")
+            return extract_text(response.content) or "(No summary)"
+
+        results = []
+        used_todo = False
+        for block in tool_calls:
+            output = execute_tool(block, SUB_HANDLERS)
+            print(f"  \033[90m[sub] {block.name}: {output[:100]}\033[0m")
+            results.append(
+                {"type": "tool_result", "tool_use_id": block.id, "content": output}
+            )
+        messages.append({"role": "user", "content": results})
+    
+    print("\033[35m[Subagent stopped]\033[0m")
+    return "Subagent stopped after 30 turns without a final answer."
+
+#分配Task
+TASK_TOOL = {
+    "name": "task",
+    "description": "Run a subagent with fresh conversation context and return its final text.",
+    "input_schema": {
+        "type": "object",
+        "properties": {"prompt": {"type": "string", "minLength": 1}},
+        "required": ["prompt"],
+    },
+}
+
+#现在的总工具集
+TOOLS = [*BASE_TOOLS, TASK_TOOL]
+TOOL_HANDLERS = {**BASE_HANDLERS, "task": run_subagent}
+
 #The Loop (CORE)
 def agent_loop(messages: list):
     rounds_since_todo = 0
     while True:
         response = client.messages.create(
-            model=MODEL, system=SYSTEM, messages=messages,
-            tools=TOOLS, max_tokens=8000
+            model=MODEL, 
+            system=SYSTEM, 
+            messages=messages,
+            tools=TOOLS, 
+            max_tokens=8000
         )
 
         #本次的回复，可能是工具调用请求，在下面进行判断是否执行
@@ -339,15 +429,7 @@ def agent_loop(messages: list):
         results = []
         used_todo = False
         for block in tool_calls:
-            blocked = trigger_hook("PreToolUse", block)
-            if blocked:
-                results.append({"type": "tool_result","toll_use_id": block.id,
-                                "content": str(blocked)})
-                continue
-            #原来只有一个bash，现在要获取工具名再调用
-            handler = TOOL_HANDLERS.get(block.name)
-            output = handler(**block.input) if handler else f"Unknown: {block.name}"
-            trigger_hook("PostToolUse", block, output)
+            output = execute_tool(block, TOOL_HANDLERS)
             if block.name == "todo_write":
                 used_todo = True
             results.append(
