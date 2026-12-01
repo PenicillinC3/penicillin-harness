@@ -1,9 +1,11 @@
 import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
+from importlib.metadata import metadata
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 import re   #正则表达式，用来在下面约束模型
 import json #todolist
 import ast  #todolist
+import yaml #skills system
 
 from sympy import false
 
@@ -25,6 +27,7 @@ if os.getenv("ANTHROPIC_BASE_URL"):     #判断url有没有，并删除ANTHROPIC
     os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 
 WORKDIR = Path.cwd()    #规范化路径，方便下面使模型不跑出工作区外
+SKILLS_DIR = WORKDIR / "skills"
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
 MODEL = os.environ["MODEL_ID"]      #定义模型名
 
@@ -34,12 +37,69 @@ ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用b
     if os.name == "nt" #获取系统类型
     else "Unix-like: the bash tool runs the system shell"
 )
-SYSTEM = ( #系统提示词，最初给模型的
+
+class SkillLoader:
+    def __init__(self, skills_dir: Path):
+        self.skills_dir = skills_dir
+        self.skills: dict[str, dict[str, str]] = {}
+        self.scan()
+
+    #把整个.md拆成两个部分，头部为dict，正文为str
+    @staticmethod
+    def parse_frontmatter(text: str) -> tuple[dict, str]:
+        lines = text.splitlines(keepends=True)
+        if not lines or lines[0].rstrip("\r\n") != "---":
+            return {}, text
+        closing_index = next(
+            (index for index, line in enumerate(lines[1:], start=1)
+             if line.rstrip("\r\n") == "---"),
+            None,
+        )
+        if closing_index is None:
+            return {}, text
+        
+        frontmatter = "".join(lines[1:closing_index])
+        body = "".join(lines[closing_index+1:]).strip()
+        try:
+            metadata = yaml.safe_load(frontmatter) or {}
+        except yaml.YAMLError:
+            metadata = {}
+        if not isinstance(metadata, dict):
+            metadata = {}
+        return metadata, body
+    
+    #把名字和描述扫出来，放进目录里
+    def scan(self):
+        self.skills.clear()
+        if not self.skills_dir.exists():
+            return
+        
+        skills_root = self.skills_dir.resolve()
+        for manifest in sorted(self.skills_dir.glob("*/SKILL.md")):
+            if (not manifest.is_file() 
+                or not manifest.resolve().is_relative_to(skills_root)):
+                continue
+            content = manifest.read_text(encoding="utf-8")
+            metadata, body = self.parse_frontmatter(content)
+            raw_name = manifest.get("name")
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            name = name or manifest.parent.name
+            raw_description = metadata.get("description")
+            description = raw_description.strip() if isinstance(raw_description, str) else ""
+            description = description or body.split("\n", 1)[0]
+            description = " ".join(str(description).lstrip("# ").split())#删除所有的“#”和空格
+            self.skills[name] = {
+                "name": name,
+                "description": description,
+                "content": content,
+            }
+
+SYSTEM = (      #系统提示词，最初给模型的
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
     "Before starting any multi-step task, use todo_write to plan your steps. "
     "Update status as you go."
 )
-SUB_SYSTEM = (
+SUB_SYSTEM = (  #给子代理的
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
     "Complete the given task, then return a concise final answer."
 )
@@ -290,7 +350,7 @@ def permission_hook(block): #就是之前权限的pass逻辑
 #打印每一次工具调用
 def log_hook(block):
     args_preview = str(list(block.input.values())[:2])[:60]
-    print(f"\033[90m[HOOK] {block.name}({args_preview})\033[0m")
+    print(f"\033[90m[TOOLS] {block.name}({args_preview})\033[0m")
     return None
 
 #使用工具后的hooks
@@ -308,7 +368,7 @@ def summary_hook(messages: list):
     tool_count = sum(1 for m in messages
                      for b in (m.get("content") if isinstance(m.get("content"), list) else [])
                      if isinstance(b, dict) and b.get("type") == "tool_result")
-    print(f"\033[90m[HOOK] Stop: session used {tool_count} tool calls\033[0m")
+    print(f"\033[90m[SUM] Stop: session used {tool_count} tool calls\033[0m")
     return None
 
 #注册hooks
