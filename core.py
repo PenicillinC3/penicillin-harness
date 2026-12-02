@@ -5,6 +5,8 @@ from pathlib import Path #创建工具时用这个path更顺手，下面还有�
 import re   #正则表达式，用来在下面约束模型
 import json #todolist
 import ast  #todolist
+from zoneinfo import available_timezones
+
 import yaml #skills system
 
 from sympy import false
@@ -77,10 +79,10 @@ class SkillLoader:
         skills_root = self.skills_dir.resolve()
         for manifest in sorted(self.skills_dir.glob("*/SKILL.md")):
             if (not manifest.is_file() 
-                or not manifest.resolve().is_relative_to(skills_root)):
+                    or not manifest.resolve().is_relative_to(skills_root)):
                 continue
-            content = manifest.read_text(encoding="utf-8")
-            metadata, body = self.parse_frontmatter(content)
+            content = manifest.read_text(encoding="utf-8")#读文件
+            metadata, body = self.parse_frontmatter(content)#把头和身体分开
             raw_name = manifest.get("name")
             name = raw_name.strip() if isinstance(raw_name, str) else ""
             name = name or manifest.parent.name
@@ -93,12 +95,38 @@ class SkillLoader:
                 "description": description,
                 "content": content,
             }
+            
+    def catalog(self) -> str:
+        if not self.skills:
+            return "(No skills found)"
+        return "\n".join(
+            f"- {skill['name']}: {skill['description']}" 
+            for skill in self.skills.values()
+        )
+    
+    def load(self, name: str) -> str:
+        skill = self.skills.get(name)
+        if skill:
+            return skill["content"]
+        available = ", ".join(self.skills) or "none"
+        return f"Error: Unknown skill '{name}'. Available: {available}"
 
-SYSTEM = (      #系统提示词，最初给模型的
-    f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
-    "Before starting any multi-step task, use todo_write to plan your steps. "
-    "Update status as you go."
-)
+#加载skills
+SKILL_LOADER = SkillLoader(SKILLS_DIR)
+
+def build_system_prompt() -> str:
+    return (
+        f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
+        "Use tools to solve tasks. "
+        "Act, don't explain.\n\n"
+        "Before starting any multi-step task, use todo_write to plan your steps. "
+        "Update status as you go."
+        f"Skills available:\n{SKILL_LOADER.catalog()}\n\n"
+        "Use load_skill to read the full instructions when a skill applies."
+    )
+
+#系统提示词，最初给模型的
+SYSTEM = build_system_prompt()
 SUB_SYSTEM = (  #给子代理的
     f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
     "Complete the given task, then return a concise final answer."
@@ -251,7 +279,7 @@ def run_todo_write(todos: list | str) -> str:
         return output
 
 #TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
-#现在是base tools了，因为subagent不需要task
+#现在是base tools了，因为subagent不需要task和skills
 BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
     #TOOL的描述并非装饰，对模型的能力有一定影响
@@ -267,6 +295,10 @@ BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以�
      "input_schema": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}},
     {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
      "input_schema": {"type": "object", "properties": {"todos": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {"content": {"type": "string", "minLength": 1}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}},
+]
+SKILL_TOOL = [
+{"name": "load_skill", "description": "Load the full SKILL.md content by skill name.",
+     "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
 ]
 
 #工具分发
@@ -456,8 +488,11 @@ TASK_TOOL = {
 }
 
 #现在的总工具集
-TOOLS = [*BASE_TOOLS, TASK_TOOL]
-TOOL_HANDLERS = {**BASE_HANDLERS, "task": run_subagent}
+TOOLS = [*BASE_TOOLS, TASK_TOOL, SKILL_TOOL]
+TOOL_HANDLERS = {**BASE_HANDLERS, 
+                 "task": run_subagent,
+                 "load_skill": SKILL_LOADER.load,
+                 }
 
 #The Loop (CORE)
 def agent_loop(messages: list):
