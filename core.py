@@ -83,7 +83,7 @@ class SkillLoader:
                 continue
             content = manifest.read_text(encoding="utf-8")#读文件
             metadata, body = self.parse_frontmatter(content)#把头和身体分开
-            raw_name = manifest.get("name")
+            raw_name = metadata.get("name")
             name = raw_name.strip() if isinstance(raw_name, str) else ""
             name = name or manifest.parent.name
             raw_description = metadata.get("description")
