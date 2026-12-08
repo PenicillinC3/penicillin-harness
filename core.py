@@ -1,11 +1,11 @@
 import os #调用Windows，Mac或者其他的系统工具
 import subprocess #执行命令行
-from importlib.metadata import metadata
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 import re   #正则表达式，用来在下面约束模型
 import json #todolist
 import ast  #todolist
-from zoneinfo import available_timezones
+import uuid #上下文压缩新增
+import glob #上下文压缩新增
 
 import yaml #skills system
 
@@ -296,6 +296,11 @@ BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以�
     {"name": "todo_write", "description": "Create and manage a task list for your current coding session.",
      "input_schema": {"type": "object", "properties": {"todos": {"type": "array", "maxItems": 20, "items": {"type": "object", "properties": {"content": {"type": "string", "minLength": 1}, "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}}, "required": ["content", "status"]}}}, "required": ["todos"]}},
 ]
+COMPACT_TOOL = {    #在这里定义压缩上下文工具
+    "name": "compact",
+    "description": "Summarize earlier conversation to free context space.",
+    "input_schema": {"type": "object", "properties": {}},
+}
 SKILL_TOOL = [
 {"name": "load_skill", "description": "Load the full SKILL.md content by skill name.",
      "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
@@ -423,6 +428,54 @@ def execute_tool(block, handlers: dict) -> str:
     trigger_hook("PostToolUse", block, output)
     return str(output)
 
+#上下文压缩
+class ContextCompactor:
+    CONTEXT_CHAR_LIMIT = 50000              #上下文压缩阈值
+    TOOL_RESULT_BATCH_CHAR_LIMIT = 200000   #单批工具结果压缩阈值
+    LARGE_RESULT_CHAR_LIMIT = 30000         #单次工具结果压缩阈值
+    SUMMARY_INPUT_CHAR_LIMIT = 80000        #给调用摘要模型的prompt以及上下文
+    KEEP_RECENT_RESULTS = 10                #保留最近n个工具结果
+    KEEP_RECENT_MESSAGES = 10               #保留最近n个消息
+    
+    def __init__(self, llm_client, model: str, transcript_dir: Path, tool_results_dir: Path):
+        self.client = llm_client
+        self.model = model
+        self.transcript_dir = transcript_dir
+        self.tool_results_dir = tool_results_dir
+    
+    @staticmethod
+    def estimate_chars(messages: list) -> int:#把暂存文件的字节数算出来
+        return len(json.dumps(messages, default=str, ensure_ascii=False))
+    
+    @staticmethod
+    def block_type(block):
+        return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+    
+    @staticmethod
+    def has_tool_use(cls, message: dict) -> bool:
+        content = message.get("content")
+        return (
+            message.get("role") == "assistant"
+            and isinstance(content, dict) 
+            and any(cls.block_type(block) == "tool_use" for block in content)
+        )
+    
+    @staticmethod
+    def is_tool_result(message: dict) -> bool:
+        content = message.get("content")
+        return (
+            message.get("role") == "user"
+            and isinstance(content, list) 
+            and any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content)
+        )
+    
+    @staticmethod
+    def unseen_tool_result_positions(messages: list) -> set[tuple[int, int]]:
+        last_assistant = next(
+            (index for index in range(len(messages) - 1, -1, -1)
+             if messages[index].get("role") == "assistant")
+        )
+
 #subagent：
 
 #先设定好subagent的工具，也就是没有TodoList和task
@@ -479,7 +532,7 @@ def run_subagent(prompt: str) -> str:
 #分配Task
 TASK_TOOL = {
     "name": "task",
-    "description": "Run a subagent with fresh conversation context and return its final text.",
+    "description": "Run a subagent with fresh conversation context and return its final text. You need to simply write the skills that subagent will use in prompt.",
     "input_schema": {
         "type": "object",
         "properties": {"prompt": {"type": "string", "minLength": 1}},
@@ -488,7 +541,7 @@ TASK_TOOL = {
 }
 
 #现在的总工具集
-TOOLS = [*BASE_TOOLS, TASK_TOOL, SKILL_TOOL]
+TOOLS = [*BASE_TOOLS, TASK_TOOL, SKILL_TOOL, COMPACT_TOOL]
 TOOL_HANDLERS = {**BASE_HANDLERS, 
                  "task": run_subagent,
                  "load_skill": SKILL_LOADER.load,
