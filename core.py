@@ -458,7 +458,7 @@ class ContextCompactor:
         content = message.get("content")
         return (
             message.get("role") == "assistant"
-            and isinstance(content, dict) 
+            and isinstance(content, list) 
             and any(cls.block_type(block) == "tool_use" for block in content)
         )
     
@@ -679,13 +679,14 @@ class ContextCompactor:
         summary = "\n".join(getattr(block, "text", "") for block in response.content
                             if getattr(block, "type", None) == "text").strip()
         return summary or "(empty summary)"
-    
+
     @staticmethod
-    def summary_message(self, messages: list, active_request: str) -> list:
-        transcript = self.write_transcript(messages)
-        print(f"Transcript saved: {transcript}")
-        summary = self.summarize_history(messages)
-        return [self.summary_message("Compacted", active_request, summary, transcript)]
+    def summary_message(label: str, request: str, summary: str, transcript: Path) -> dict:
+        return {"role": "user", "content": (
+            f"[{label}]\n\nCurrent user request:\n{request}\n\n"
+            f"Conversation summary (reference only):\n{json.dumps(summary, ensure_ascii=False)}\n\n"
+            f"Full transcript: {transcript}"
+        )}
     
     def compact_history(self, messages: list, active_request: str) -> list:
         transcript = self.write_transcript(messages)
