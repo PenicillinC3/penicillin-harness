@@ -6,6 +6,7 @@ import json #todolist
 import ast  #todolist
 import uuid #上下文压缩新增
 import glob #上下文压缩新增
+from dataclasses import asdict, dataclass #Task系统新增
 
 import yaml #skills system
 from huggingface_hub.dataclasses import validated_field
@@ -683,7 +684,7 @@ def run_bash(command: str) -> str:
     except (FileNotFoundError, OSError) as e:
         return f"Error: {e}" #系统或文件报错处理
 
-#新增几个工具，给几个手
+#新增几个工具
 
 #前置，规范化路径&不越界
 def safe_path(p: str) -> Path:    #确保模型的动作不会超出工作区
@@ -812,6 +813,87 @@ def run_todo_write(todos: list | str) -> str:
             return f"Error: {e}"
         print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
         return output
+
+#Task系统
+#和Todo不同，这个是跨会话的，能落盘的，即使关闭还保存的任务系统
+
+TASK_DIR = WOEKDIR / ".tasks"
+#构建Task ID的字符，使下面能生成ID
+TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
+
+@dataclass
+class Task:
+    id: str
+    subject: str
+    description: str
+    status: str
+    owner: str | None
+    blockedBy: list[str]
+
+class TaskStore:
+    def __init__(self, directory: Path):
+        self.directory = directory
+
+    #初始化路径，没有.task时创建，同时防止越界
+    def _root(self, create: bool = False) -> Path:
+        if create:
+            self.directory.mkdir(parents=True, exist_ok=True)
+        root = self.directory.resolve()
+        if not root.is_relative_to(WORKDIR.resolve()):
+            raise ValueError("Task store escapes the workspace")
+        return root
+
+    #判ID有效性，最后给出一个路径
+    def _path(self, task_id: str, create_root: bool = False) -> Path:
+        if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
+            raise ValueError(f"Invalid task ID: {task_id!r}")
+        root = self._root(create=create_root)
+        path = (root / f"{task_id}.json").resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"Invalid task ID: {task_id!r}")
+        return path
+
+    def exists(self, task_id: str) -> bool:
+        return self._path(task_id).is_file()
+
+    #创建Task
+    def create(self, subject: str, description: str = "") -> Task:
+        subject = subject.strip()
+        if not subject:
+            raise ValueError("Task subject cannot be empty")
+        
+        self._root(create = True)
+        for _ in range(100):
+            task = Task(
+                id = f"task_{secrets.token_hex(4)}",
+                subject = subject,
+                description = description,
+                status = "pending",
+                owner = None,
+                blockedBy = [],
+            )
+            try:
+                with self._path(task.id, create_root=True).open("x", encoding="utf-8") as handle:
+                    json.dump(asdict(task), handle, indent=2)
+                return task
+            except FileExistsError:
+                continue
+        raise RuntimeError("Could not allocate a unique task ID")
+
+    #看task_id能不能找到最终依赖target_id
+    def _depends_on(self, task_id: str, target_id: str) -> bool:
+        pending = [task_id]
+        visited = set()
+        while pending:
+            current = pending.pop()
+            if current == target_id:
+                return True
+            if current in visited:
+                continue
+            visited.add(current)
+            pending.extend(self.load(current).blockedBy)
+        return False
+
 
 #TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
 #现在是base tools了，因为subagent不需要task和skills
