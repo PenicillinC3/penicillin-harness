@@ -3,3 +3,4 @@
 /.editorconfig
 /PLAYGROUND
 /.vscode
+__pycache__/core.cpython-313.pyc

@@ -7,10 +7,9 @@ import ast  #todolist
 import uuid #上下文压缩新增
 import glob #上下文压缩新增
 from dataclasses import asdict, dataclass #Task系统新增
+import secrets
 
 import yaml #skills system
-from huggingface_hub.dataclasses import validated_field
-from torch.mtia import snapshot
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -197,20 +196,20 @@ class Memory:
             return False
     
         #防止单会话存成长期记忆
-        candidate_text = Memory._normalized_memory_text(f"{name}\n{description}\n{body}")
+        candidate_text = self._normalized_memory_text(f"{name}\n{description}\n{body}")
         if any(marker in candidate_text for marker in TEMPORARY_MEMORY_MARKERS):
             return False
         
         #记忆去重
-        slug = Memory.memory_slug(name)
-        normalized_description = Memory._normalized_memory_text(description)
-        normalized_body = Memory._normalized_memory_text(body)
+        slug = self.memory_slug(name)
+        normalized_description = self._normalized_memory_text(description)
+        normalized_body = self._normalized_memory_text(body)
         for memory in existing:
-            if Memory.memory_slug(str(memory.get("name", ""))) == slug:
+            if self.memory_slug(str(memory.get("name", ""))) == slug:
                 return False
-            if Memory._normalized_memory_text(str(memory.get("description", ""))) == normalized_description:
+            if self._normalized_memory_text(str(memory.get("description", ""))) == normalized_description:
                 return False
-            if Memory._normalized_memory_text(str(memory.get("body", ""))) == normalized_body:
+            if self._normalized_memory_text(str(memory.get("body", ""))) == normalized_body:
                 return False
         
         return True
@@ -262,13 +261,13 @@ class Memory:
             self.memory_document(name, mem_type, description, body),
             encoding = "utf-8",
         )
-        Memory.rebuild_memory_index()
+        self.rebuild_memory_index()
         return path
     
     #读索引
     def read_memory_index(self) -> str:
         try:
-            path = self.memory_path(self.memory_index, allow_index=True)
+            path = self.memory_path(self.memory_index.name, allow_index=True)
         except ValueError:
             return None
         return path.read_text(encoding="utf-8") if path.is_file() else None
@@ -393,7 +392,7 @@ class Memory:
         }
         if scope:
             validated["scope"] = scope
-            return validated
+        return validated
     
     #校验和重建索引，并调用write写记忆文件
     def extract_memories(self, messages: list) -> int:
@@ -817,7 +816,12 @@ def run_todo_write(todos: list | str) -> str:
 #Task系统
 #和Todo不同，这个是跨会话的，能落盘的，即使关闭还保存的任务系统
 
-TASK_DIR = WOEKDIR / ".tasks"
+#此处有一个新增的特色，叫做依赖
+#依赖就是当任务A完成之后任务B才可以开始并完成
+#设计这个依赖是因为如果我们要先买饭再吃饭，买饭就是吃饭的依赖
+#如上，我们为了不串Task，设计一个依赖系统
+
+TASK_DIR = WORKDIR / ".tasks"
 #构建Task ID的字符，使下面能生成ID
 TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
 
@@ -893,9 +897,171 @@ class TaskStore:
             visited.add(current)
             pending.extend(self.load(current).blockedBy)
         return False
+    
+    #更新依赖
+    def update_dependencies(self, task_id: str, add_blocked_by: list[str]) -> Task:
+        if not isinstance(add_blocked_by, list):
+            raise ValueError("addBlockedBy must be a list of task IDs")
+        
+        task = self.load(task_id)
+        if task.status != "pending" or task.owner is not None:
+            raise ValueError(
+                f"Task {task_id} dependencies can only be updated while "
+                "pending and unowned"
+            )
+        
+        dependencies = list(dict.fromkeys(add_blocked_by))
+        for dependency in dependencies:
+            if dependency == task_id:
+                raise ValueError("Task cannot depend on itself")
+            if not self.exists(dependency):
+                raise ValueError(f"Dependency not found: {dependency}")
+            if dependency not in task.blockedBy and self._depends_on(dependency, task_id):
+                raise ValueError(f"Dependency cycle detected: {task_id} -> {dependency}")
+        
+        task.blockedBy.extend(
+            dependency for dependency in dependencies
+            if dependency not in task.blockedBy
+        )
+        self.save(task)
+        return task
 
+    #写进json
+    def save(self, task: Task) -> None:
+        self._path(task.id, create_root=True).write_text(
+            json.dumps(asdict(task), indent=2),
+            encoding="utf-8"
+        )
 
-#TOOLS和TOOLS_HANDLERS要放在下面，python是由上到下执行的
+    #读取json
+    def load(self, task_id: str) -> Task:
+        data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
+        task = Task(**data)
+        if task.id != task_id:
+            raise ValueError(f"Task file ID does not match {task_id}")
+        if task.status not in ("pending", "in_progress", "completed"):
+            raise ValueError(f"Invalid task status: {task.status}")
+        return task
+
+    #返回所有json的文件名（相当于目录了）
+    def list(self) -> list[Task]:
+        if not self.directory.exists():
+            return []
+        root = self._root()
+        return[self.load(path.stem)
+                for path in sorted(root.glob("task_*.json"))]
+
+TASKS = TaskStore(TASK_DIR)
+
+#把python对象化为字符串
+def get_task(task_id: str) -> str:
+    return json.dumps(asdict(TASKS.load(task_id)), indent=2)
+
+#未完成的依赖
+def incomplete_dependencies(task: Task) -> list[str]:
+    incomplete = []
+    for dependency in task.blockedBy:
+        try:
+            if TASKS.load(dependency).status != "completed":
+                incomplete.append(dependency)
+        except (FileNotFoundError, ValueError):
+            incomplete.append(dependency)
+    return incomplete
+
+def can_start(task_id: str) -> bool:
+    return not incomplete_dependencies(TASKS.load(task_id))
+
+#Claim的设计：
+#防止多Agent协作时任务抢着做，就是让任务被一些Agent各自认领
+def claim_task(task_id: str, owner: str = "agent") -> str:
+    tasks = TASKS.load(task_id)
+
+    if task.status != "pending":
+        return f"Task {task_id} is {task.status}, cannot claim"
+    dependencies = incomplete_dependencies(task)
+    if dependencies:
+        return f"Blocked by: {dependencies}"
+    
+    task.owner = owner
+    task.status = "in_progress"
+    TASKS.save(task)
+    print(f"  [claim] {task.subject} -> in_progress (owner: {owner})")
+    return f"Claimed {task.id} ({task.subject})"
+
+#任务完成信息
+def complete_task(task_id: str, owner: str = "agent") -> str:
+    task = TASKS.load(task_id)
+    if task.status != "in_progress":
+        return f"Task {task_id} is {task.status}, cannot complete"
+    if task.owner != owner:
+        return f"Task {task_id} is owned by {task.owner}, not {owner}"
+
+    ready_before = {
+        candidate.id
+        for candidate in TASKS.list()
+        if candidate.status == "pending"
+        and candidate.blockedBy
+        and can_start(candidate.id)
+    }
+    task.status = "completed"
+    TASKS.save(task)
+    unblocked = [candidate.subject for candidate in TASKS.list()
+                 if candidate.status == "pending"
+                 and candidate.blockedBy
+                 and candidate.id not in ready_before
+                 and can_start(candidate.id)]
+    print(f"  [complete] {task.subject}")
+    message = f"Complete {task.id} ({task.subject})"
+    if unblocked:
+        message += f"\nUnblocked: {', '.join(unblocked)}"
+        print(f"  [unblocked] {', '.join(unblocked)}")
+    return message
+
+#给Task系统的工具：
+#看函数名就知道干什么
+
+def run_create_task(subject: str, description: str = "") -> str:
+    task = TASKS.create(subject, description)
+    print(f"  [create] {task.subject}")
+    return f"Created {task.id}: {task.subject}"
+
+def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
+    task = TASKS.update_dependencies(task_id, addBlockedBy)
+    dependencies = ", ".join(task.blockedBy) or "(none)"
+    print(f"  [update] {task.subject} blockedBy: {dependencies}")
+    return f"Updated {task.id} blockedBy: {dependencies}"
+
+def run_list_tasks() -> str:
+    tasks = TASKS.list()
+    if not tasks:
+        return "No tasks. Use create_task to add some."
+    lines = []
+    for task in tasks:
+        marker = {
+            "pending": "[ ]",
+            "in_progress": "[~]",
+            "completed": "[v]",
+        }.get(task.status, "[?]")
+        dependencies = (
+            f" (blockedBy: {', '.join(task.blockedBy)})"
+            if task.blockedBy else ""
+        )
+        owner = f" [{task.owner}]" if task.owner else ""
+        lines.append(
+            f"{marker} {task.id}: {task.subject} "
+            f"[{task.status}]{owner}{dependencies}"
+        )
+    return "\n".join(lines)
+
+def run_get_task(task_id: str) -> str:
+    return get_task(task_id)
+
+def run_claim_task(task_id: str) -> str:
+    return claim_task(task_id, owner="agent")
+
+def run_complete_task(task_id: str) -> str:
+    return complete_task(task_id, owner="agent")
+
 #现在是base tools了，因为subagent不需要task和skills
 BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
@@ -919,14 +1085,36 @@ COMPACT_TOOL = {    #在这里定义压缩上下文工具
     "input_schema": {"type": "object", "properties": {}},
 }
 SKILL_TOOL = [
-{"name": "load_skill", "description": "Load the full SKILL.md content by skill name.",
+    {"name": "load_skill", "description": "Load the full SKILL.md content by skill name.",
      "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+]
+TASK_TOOLS = [
+    {"name": "create_task", "description": "Create a task and return its runtime-generated ID.",
+     "input_schema": {"type": "object", "properties": {"subject": {"type": "string"}, "description": {"type": "string"}}, "required": ["subject"], "additionalProperties": False}},
+    {"name": "update_task", "description": "Add dependencies using IDs returned by create_task.",
+     "input_schema": {"type": "object", "properties": {"task_id": {"type": "string", "pattern": "^task_[0-9a-f]{8}$"}, "addBlockedBy": {"type": "array", "items": {"type": "string", "pattern": "^task_[0-9a-f]{8}$"}, "minItems": 1}}, "required": ["task_id", "addBlockedBy"], "additionalProperties": False}},
+    {"name": "list_tasks", "description": "List tasks with status, owner, and dependencies.",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "get_task", "description": "Get a task by ID.",
+     "input_schema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
+    {"name": "claim_task", "description": "Claim a pending task whose dependencies are complete.",
+     "input_schema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
+    {"name": "complete_task", "description": "Complete the task claimed by this agent.",
+     "input_schema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},
 ]
 
 #工具分发
 BASE_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write,
     "edit_file": run_edit, "glob": run_glob, "todo_write": run_todo_write,
+}
+TASK_HANDLERS = {
+    "create_task": run_create_task,
+    "update_task": run_update_task,
+    "list_tasks": run_list_tasks,
+    "get_task": run_get_task,
+    "claim_task": run_claim_task,
+    "complete_task": run_complete_task,
 }
 
 #Hooks系统，相当于对纯净loop的插件
@@ -1339,9 +1527,9 @@ class ContextCompactor:
 COMPACTOR = ContextCompactor(client, MODEL, TRANSCRIPT_DIR, TOOL_RESULTS_DIR)
 MAX_REACTIVE_RETRIES = 1
 
-#subagent：
+#Subagent：
 
-#先设定好subagent的工具，也就是没有TodoList和task
+#先设定好subagent的工具，也就是没有TodoList和SubAgent
 SUB_TOOLS = list(BASE_TOOLS)
 SUB_HANDLERS = dict(BASE_HANDLERS)
 
@@ -1381,7 +1569,6 @@ def run_subagent(prompt: str) -> str:
             return extract_text(response.content) or "(No summary)"
 
         results = []
-        used_todo = False
         for block in tool_calls:
             output = execute_tool(block, SUB_HANDLERS)
             print(f"  \033[90m[sub] {block.name}: {output[:100]}\033[0m")
@@ -1393,9 +1580,9 @@ def run_subagent(prompt: str) -> str:
     print("\033[35m[Subagent stopped]\033[0m")
     return "Subagent stopped after 30 turns without a final answer."
 
-#分配Task
-TASK_TOOL = {
-    "name": "task",
+#分配SubAgent
+SUB_AGENT_TOOL = {
+    "name": "sub_agent",
     "description": "Run a subagent with fresh conversation context and return its final text. You need to simply write the skills that subagent will use in prompt.",
     "input_schema": {
         "type": "object",
@@ -1405,10 +1592,11 @@ TASK_TOOL = {
 }
 
 #现在的总工具集
-TOOLS = [*BASE_TOOLS, TASK_TOOL, SKILL_TOOL, COMPACT_TOOL]
+TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, SKILL_TOOL, COMPACT_TOOL, TASK_TOOLS]
 TOOL_HANDLERS = {**BASE_HANDLERS, 
-                 "task": run_subagent,
+                 "sub_agent": run_subagent,
                  "load_skill": SKILL_LOADER.load,
+                 **TASK_HANDLERS
                  }
 
 #The Loop (CORE)
