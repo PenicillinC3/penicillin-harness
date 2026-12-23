@@ -1,15 +1,18 @@
-import os #调用Windows，Mac或者其他的系统工具
-import subprocess #执行命令行
-from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
-import re   #正则表达式，用来在下面约束模型
-import json #todolist
-import ast  #todolist
-import uuid #上下文压缩新增
-import glob #上下文压缩新增
-from dataclasses import asdict, dataclass #Task系统新增
+import os           #调用Windows，Mac或者其他的系统工具
+import subprocess   #执行命令行
+import re           #正则表达式，用来在下面约束模型
+import json         #todolist
+import ast          #todolist
+import uuid         #上下文压缩新增
+import glob         #上下文压缩新增
 import secrets
-
-import yaml #skills system
+import yaml         #skills system
+import atexit       #后台任务
+import signal       #后台任务
+import threading    #后台任务
+import time         #后台任务
+from dataclasses import asdict, dataclass #Task系统新增
+from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -141,7 +144,7 @@ class Memory:
     #解析字段
     @staticmethod
     def parse_frontmatter(text: str) -> tuple[dict, str]:
-        if not text.startswith("---\n"):
+        if not text.startswith(("---\n", "---\r\n")):
             return {}, text
         parts = text.split("---", 2)
         if len(parts) < 3:
@@ -161,7 +164,7 @@ class Memory:
     def memory_path(self, filename, allow_index=False) -> Path:
         if Path(filename).name != filename:
             raise ValueError(f"Invalid memory filename: {filename}")
-        if filename == self.memory_index.name and not allow_index:\
+        if filename == self.memory_index.name and not allow_index:
             raise ValueError(f"The memory index is not a memory record")
         
         root = self.memory_dir.resolve()
@@ -196,20 +199,20 @@ class Memory:
             return False
     
         #防止单会话存成长期记忆
-        candidate_text = self._normalized_memory_text(f"{name}\n{description}\n{body}")
+        candidate_text = Memory._normalized_memory_text(f"{name}\n{description}\n{body}")
         if any(marker in candidate_text for marker in TEMPORARY_MEMORY_MARKERS):
             return False
         
         #记忆去重
-        slug = self.memory_slug(name)
-        normalized_description = self._normalized_memory_text(description)
-        normalized_body = self._normalized_memory_text(body)
+        slug = Memory.memory_slug(name)
+        normalized_description = Memory._normalized_memory_text(description)
+        normalized_body = Memory._normalized_memory_text(body)
         for memory in existing:
-            if self.memory_slug(str(memory.get("name", ""))) == slug:
+            if Memory.memory_slug(str(memory.get("name", ""))) == slug:
                 return False
-            if self._normalized_memory_text(str(memory.get("description", ""))) == normalized_description:
+            if Memory._normalized_memory_text(str(memory.get("description", ""))) == normalized_description:
                 return False
-            if self._normalized_memory_text(str(memory.get("body", ""))) == normalized_body:
+            if Memory._normalized_memory_text(str(memory.get("body", ""))) == normalized_body:
                 return False
         
         return True
@@ -226,11 +229,11 @@ class Memory:
     
     #更新记忆索引
     def rebuild_memory_index(self) -> None:
-        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+        self.memory_dir.mkdir(parents=True, exist_ok=True)
         lines = []
         
-        for path in sorted(MEMORY_DIR.glob("*.md")):
-            if path.name == MEMORY_INDEX.name:
+        for path in sorted(self.memory_dir.glob("*.md")):
+            if path.name == self.memory_index.name:
                 continue
             try:
                 path = self.memory_path(path.name)
@@ -242,7 +245,7 @@ class Memory:
             first_line = next((line for line in body.splitlines() if line.strip()), "")
             description = " ".join(str(metadata.get("description") or first_line).split())
             lines.append(f"- [{name}]({path.name}) - {description}")
-        self.memory_path(MEMORY_INDEX.name, allow_index=True).write_text(
+        self.memory_path(self.memory_index.name, allow_index=True).write_text(
             "\n".join(lines) + ("\n" if lines else ""), encoding="utf-8"
         )
     
@@ -253,10 +256,10 @@ class Memory:
         if mem_type not in MEMORY_TYPES:
             raise ValueError(f"Unknown memory type: {mem_type}")
         if not description.strip() or not body.strip():
-            raise ValueError("Memory description and description cannot be empty")
+            raise ValueError("Memory description and body cannot be empty")
         
-        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-        path = self.memory_path(f"{Memory.memory_slug(name)}.md")
+        self.memory_dir.mkdir(parents=True, exist_ok=True)
+        path = self.memory_path(f"{self.memory_slug(name)}.md")
         path.write_text(
             self.memory_document(name, mem_type, description, body),
             encoding = "utf-8",
@@ -265,7 +268,7 @@ class Memory:
         return path
     
     #读索引
-    def read_memory_index(self) -> str:
+    def read_memory_index(self) -> str | None:
         try:
             path = self.memory_path(self.memory_index.name, allow_index=True)
         except ValueError:
@@ -283,10 +286,10 @@ class Memory:
     #把记忆文件们整理成索引
     def list_memory_files(self) -> list[dict]:
         records = []
-        if not MEMORY_DIR.exists():
+        if not self.memory_dir.exists():
             return records
-        for path in sorted(MEMORY_DIR.glob("*.md")):
-            if path.name == MEMORY_INDEX.name:
+        for path in sorted(self.memory_dir.glob("*.md")):
+            if path.name == self.memory_index.name:
                 continue
             try:
                 path = self.memory_path(path.name)
@@ -512,8 +515,8 @@ class Memory:
                 for record in records
             }
             try:
-                for path in MEMORY_DIR.glob("*.md"):
-                    if path.name != MEMORY_INDEX.name:
+                for path in self.memory_dir.glob("*.md"):
+                    if path.name != self.memory_index.name:
                         try:
                             self.memory_path(path.name).unlink()
                         except ValueError:
@@ -531,8 +534,8 @@ class Memory:
                     )
                 self.rebuild_memory_index()
             except Exception as e:
-                for path in MEMORY_DIR.glob("*.md"):
-                    if path.name != MEMORY_INDEX.name:
+                for path in self.memory_dir.glob("*.md"):
+                    if path.name != self.memory_index.name:
                         try:
                             self.memory_path(path.name).unlink()
                         except ValueError:
@@ -635,7 +638,8 @@ def build_system_prompt(relevant_memories: str = "") -> str:
     sections = [
         (
             f"You are a coding agent at {WORKDIR}. Environment: {ENVIRONMENT_PROMPT}. "
-            "Use tools to solve tasks. Act, don't explain."
+            "Use tools to solve tasks."
+            "Set run_in_background to true only for independent Bash commands."
         ),
         (
             "Memory is selected background knowledge, not a transcript. "
@@ -667,21 +671,92 @@ SUB_SYSTEM = (  #给子代理的
     "Complete the given task, then return a concise final answer."
 )
 
-#正式的工具调用，真的跑bash在这里
-def run_bash(command: str) -> str:
+#给后台任务几个工具
+_shell_processes: set[subprocess.Popen] = set()
+_shell_process_lock = threading.RLock()
+
+#停止一个shell命令及其子命令
+def _stop_process_group(process: subprocess.Popen):
+    #Win端
+    if os.name == "nt":
+        for stop in (process.terminate, process.kill):
+            if process.poll() is not None:
+                return
+            try:
+                stop()
+            except OSError:
+                return
+            try:
+                process.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+        return
+    
+    #FallBack
+    for sig in (signal.SIGTERM, getattr(signal, "SIGKILL", signal.SIGTERM)):
+        try:
+            os.killpg(process.pid, sig)
+        except(ProcessLookupError, OSError):
+            return
+        time.sleep(0.05)
+
+#停止所有shell进程
+def _stop_all_shell_processes():
+    with _shell_process_lock:
+        processes = list(_shell_processes)
+    for process in processes:
+        _stop_process_group(process)
+
+#输出结束码
+def _handle_termination_signal(signum, _frame):
+    _stop_all_shell_processes()
+    raise SystemExit(128 + signum)
+
+atexit.register(_stop_all_shell_processes)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+
+#新建一个后台进程
+def _run_bash_process(command: str) -> tuple[str, int | None]:
+    process = None
+    #新会话Only on Mac，Win上跳过
     try:
-        r = subprocess.run(command, shell=True, cwd=WORKDIR,
-                           capture_output=True, text=True, errors="replace", timeout=120)
-        if r.returncode != 0:
-           err = (r.stderr or r.stdout).strip()
-           return f"Error (exit: {r.returncode}): {err}"
-        out = r.stdout.strip()
-        #下面的只是代表python运行错误，在bash里面可能运行错误但是回复正确
-        return out[:50000] if out else "(No output)"
+        popen_kwargs = {} if os.name == "nt" else {"start_new_session": True}
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            cwd=WORKDIR,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True, errors="replace",
+            **popen_kwargs,
+        )
+        with _shell_process_lock:
+            _shell_processes.add(process)
+        stdout, stderr = process.communicate(timeout=120)
+        output = (stdout + stderr).strip()
+        return (output[:50000] if output else "(no output)"), process.returncode
     except subprocess.TimeoutExpired:
-        return "Timed out(120s)" #超时报错处理
-    except (FileNotFoundError, OSError) as e:
-        return f"Error: {e}" #系统或文件报错处理
+        return "Error: Timeout (120s)", None
+    except OSError as e:
+        return f"Error: {type(e).__name__}: {e}", None
+    finally:
+        if process is not None:
+            _stop_process_group(process)
+            try:
+                process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+            with _shell_process_lock:
+                _shell_processes.discard(process)
+
+def _format_bash_result(output: str, exit_code: int | None) -> str:
+    if exit_code in (0, None):
+        return output
+    return f"Error: command exited with status {exit_code} \n{output}"
+
+#正式的工具调用，真的跑bash在这里
+def run_bash(command: str, run_in_background: bool = False) -> str:
+    return _format_bash_result(*_run_bash_process(command))
 
 #新增几个工具
 
@@ -814,7 +889,7 @@ def run_todo_write(todos: list | str) -> str:
         return output
 
 #Task系统
-#和Todo不同，这个是跨会话的，能落盘的，即使关闭还保存的任务系统
+#和7odo不同，这个是跨会话的，能落盘的，即使关闭还保存的任务系统
 
 #此处有一个新增的特色，叫做依赖
 #依赖就是当任务A完成之后任务B才可以开始并完成
@@ -976,17 +1051,17 @@ def can_start(task_id: str) -> bool:
 def claim_task(task_id: str, owner: str = "agent") -> str:
     tasks = TASKS.load(task_id)
 
-    if task.status != "pending":
-        return f"Task {task_id} is {task.status}, cannot claim"
-    dependencies = incomplete_dependencies(task)
+    if tasks.status != "pending":
+        return f"Task {task_id} is {tasks.status}, cannot claim"
+    dependencies = incomplete_dependencies(tasks)
     if dependencies:
         return f"Blocked by: {dependencies}"
     
-    task.owner = owner
-    task.status = "in_progress"
-    TASKS.save(task)
-    print(f"  [claim] {task.subject} -> in_progress (owner: {owner})")
-    return f"Claimed {task.id} ({task.subject})"
+    tasks.owner = owner
+    tasks.status = "in_progress"
+    TASKS.save(tasks)
+    print(f"  [claim] {tasks.subject} -> in_progress (owner: {owner})")
+    return f"Claimed {tasks.id} ({tasks.subject})"
 
 #任务完成信息
 def complete_task(task_id: str, owner: str = "agent") -> str:
@@ -1064,10 +1139,10 @@ def run_complete_task(task_id: str) -> str:
 
 #现在是base tools了，因为subagent不需要task和skills
 BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
-    {"name": "bash","description": "Run a shell command. Use for file operations, git, package management, etc.",
+    {"name": "bash", "description": "Run a shell command. Set run_in_background to true only for independent Bash commands.",
     #TOOL的描述并非装饰，对模型的能力有一定影响
     "input_schema": { #告诉模型工具的参数结构，生成内容块时，按照这个生成
-    "type": "object" ,"properties": {"command": {"type": "string"}},"required": ["command"],},},
+        "type": "object","properties": {"command": {"type": "string"},"run_in_background": {"type": "boolean"}},"required": ["command"]}},
     {"name": "read_file", "description": "Read file contents.",
      "input_schema": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}},
     {"name": "write_file", "description": "Write content to a file.",
@@ -1173,7 +1248,7 @@ def permission_hook(block): #就是之前权限的pass逻辑
         ):
             print(f"\n\033[33mPotentially destructive command. \033[0m")
             print(f"    Tool: {block.name}({block.input})")
-            choice = input("Do you want to continue? [y/N]: ").strip().lower().lower()
+            choice = input("Do you want to continue? [y/N]: ").strip().lower()
             if choice not in ["y", "yes"]:
                 return "Permission denied by user."
     #用户审批（越界）
@@ -1188,6 +1263,12 @@ def permission_hook(block): #就是之前权限的pass逻辑
     return None
     
 #使用工具前的hooks
+
+#上下文注入
+def context_inject_hook(query: str):
+    """UserPromptSubmit: log the working directory.（目前是）"""
+    print(f"\033[90m[HOOK] UserPromptSubmit: working in {WORKDIR}\033[0m")
+    return None
 
 #打印每一次工具调用
 def log_hook(block):
@@ -1214,22 +1295,152 @@ def summary_hook(messages: list):
     return None
 
 #注册hooks
+register_hook("UserPromptSubmit", context_inject_hook)
 register_hook("PreToolUse", permission_hook)
 register_hook("PreToolUse", log_hook)
 register_hook("PostToolUse", large_output_hook)
 register_hook("Stop", summary_hook)
 
-#现在执行工具变为函数，使loop更加简洁
-def execute_tool(block, handlers: dict) -> str:
-    blocked = trigger_hook("PreToolUse", block)
-    if blocked:
-        return str(blocked)
+#后台任务
+
+class BackgroundManager:
+    def __init__(self):
+        self.tasks: dict[str, dict] = {}
+        self.results: dict[str, str] = {}
+        self._ready: list[str] = []
+        self._counter = 0
+        self._lock = threading.Lock()
+    
+    #开始一个背景进程
+    def start(self, block) -> str:
+        if block.name != "bash":
+            raise ValueError("Only Bash commands can run in the background")
+        command = block.input.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("Bash command cannot be empty")
+
+        with self._lock:
+            self._counter += 1
+            task_id = f"bg_{self._counter:04d}"
+            self.tasks[task_id] = {
+                "tool_use_id": block.id,
+                "command": command,
+                "status": "running",
+            }
+
+        thread = threading.Thread(
+            target=self._run,
+            args=(task_id, command),
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception:
+            with self._lock:
+                self.tasks.pop(task_id, None)
+            raise
+        print(f"  [background] started {task_id}: {command[:60]}")
+        return task_id
+
+    #启动背景进程
+    def _run(self, task_id: str, command: str):
+        try:
+            output, exit_code = _run_bash_process(command)
+            result = _format_bash_result(output, exit_code)
+            status = "completed" if exit_code == 0 else "failed"
+        except Exception as e:
+            result = f"Error: {type(e).__name__}: {e}"
+            status = "failed"
+
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if task is None:
+                return
+            task["status"] = status
+            self.results[task_id] = result
+            self._ready.append(task_id)
+
+    #异步收集并回传已完成的任务
+    def collect(self) -> list[str]:
+        with self._lock:
+            ready = []
+            for task_id in self._ready:
+                task = self.tasks.pop(task_id, None)
+                result = self.results.pop(task_id, "")
+                if task is not None:
+                    ready.append((task_id, task, result))
+            self._ready.clear()
+
+        #后台任务完成通知单：把结果回传
+        notifications = []
+        for task_id, task, result in ready:
+            notifications.append(
+                f"<task_notification>\n"
+                f"  <task_id>{task_id}</task_id>\n"
+                f"  <status>{task['status']}</status>\n"
+                f"  <command>{task['command']}</command>\n"
+                f"  <summary>{result[:500]}</summary>\n"
+                f"</task_notification>"
+            )
+            print(f"  [background] collected {task_id}: {task['status']}")
+        return notifications
+
+BACKGROUND = BackgroundManager()
+background_tasks = BACKGROUND.tasks
+background_results = BACKGROUND.results
+
+def should_run_background(tool_name: str, tool_input: dict) -> bool:
+    return (
+        tool_name == "bash"
+        and tool_input.get("run_in_background") is True
+    )
+
+def inject_background_results(messages: list) -> int:
+    notifications = BACKGROUND.collect()
+    if not notifications:
+        return 0
+
+    blocks = [{"type": "text", "text": item} for item in notifications]
+    if messages and messages[-1].get("role") == "user":
+        content = messages[-1].get("content", "")
+        if isinstance(content, list):
+            content.extend(blocks)
+        else:
+            messages[-1]["content"] = [
+                {"type": "text", "text": str(content)},
+                *blocks,
+            ]
+    else:
+        messages.append({"role": "user", "content": blocks})
+    return len(notifications)
+
+#工具执行在这里
+def call_tool(block, handlers: dict) -> str:
     handler = handlers.get(block.name)
     try:
         output = handler(**block.input) if handler else f"Unknown: {block.name}"
     except Exception as e:
         output = f"Error: {e}"
-        
+    return str(output)
+
+#执行工具调用的分流
+def execute_tool(block, handlers: dict) -> str:
+    blocked = trigger_hook("PreToolUse", block)
+    if blocked:
+        return str(blocked)
+
+    if should_run_background(block.name, block.input):
+        try:
+            task_id = BACKGROUND.start(block)
+            output = (
+                f"[Background task {task_id} started] "
+                "The result will be collected on a later turn."
+            )
+        except Exception as e:
+            output = f"Error: {e}"
+    else:
+        output = call_tool(block, handlers)
+       
     trigger_hook("PostToolUse", block, output)
     return str(output)
 
@@ -1592,7 +1803,7 @@ SUB_AGENT_TOOL = {
 }
 
 #现在的总工具集
-TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, SKILL_TOOL, COMPACT_TOOL, TASK_TOOLS]
+TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, *SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS]
 TOOL_HANDLERS = {**BASE_HANDLERS, 
                  "sub_agent": run_subagent,
                  "load_skill": SKILL_LOADER.load,
@@ -1607,6 +1818,7 @@ def agent_loop(messages: list, active_request: str):
     SYSTEM = build_system_prompt(relevant_memories)
     while True:
         messages[:] = COMPACTOR.prepare(messages, active_request)
+        inject_background_results(messages)
         try:
             response = client.messages.create(
                 model=MODEL, 
