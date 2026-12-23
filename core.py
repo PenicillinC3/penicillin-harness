@@ -1389,12 +1389,14 @@ BACKGROUND = BackgroundManager()
 background_tasks = BACKGROUND.tasks
 background_results = BACKGROUND.results
 
+#判断是否后台运行
 def should_run_background(tool_name: str, tool_input: dict) -> bool:
     return (
         tool_name == "bash"
         and tool_input.get("run_in_background") is True
     )
 
+#在上下文中插入结果
 def inject_background_results(messages: list) -> int:
     notifications = BACKGROUND.collect()
     if not notifications:
