@@ -11,6 +11,7 @@ import atexit       #后台任务
 import signal       #后台任务
 import threading    #后台任务
 import time         #后台任务
+from datetime import datetime #定时任务
 from dataclasses import asdict, dataclass #Task系统新增
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
 
@@ -37,6 +38,7 @@ MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"   #Compact内容
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
+DURABLE_PATH = WORKDIR / ".scheduled_tasks.json"
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
 MODEL = os.environ["MODEL_ID"]      #定义模型名
 
@@ -662,6 +664,11 @@ def build_system_prompt(relevant_memories: str = "") -> str:
             f"Skills available:\n{SKILL_LOADER.catalog()}\n\n"
             "Use load_skill to read the full instructions when a skill applies."
         )
+    sections.append(
+        "Use schedule_cron to run a prompt at a future local time "
+        "with a 5-field cron expression. "
+        "Use list_crons / cancel_cron to manage scheduled jobs."
+    )
       
     return "\n\n".join(sections)
 
@@ -1396,7 +1403,7 @@ def should_run_background(tool_name: str, tool_input: dict) -> bool:
         and tool_input.get("run_in_background") is True
     )
 
-#在上下文中插入结果
+#在上下文中插入结果  
 def inject_background_results(messages: list) -> int:
     notifications = BACKGROUND.collect()
     if not notifications:
@@ -1415,6 +1422,350 @@ def inject_background_results(messages: list) -> int:
     else:
         messages.append({"role": "user", "content": blocks})
     return len(notifications)
+
+#定时任务，类似于Claude里面的schedule
+@dataclass
+class CronJob:
+    id: str
+    cron: str
+    prompt: str
+    recurring: bool
+    durable: bool #一次性还是持久生效
+    pending_delivery: bool = False #到时间但是没有投递给模型
+    last_fired: str | None = None #去重
+
+scheduled_jobs: dict[str, CronJob] = {}
+cron_queue: list[CronJob] = []
+cron_lock = threading.RLock()
+
+#定时任务开始
+
+#匹配时间
+def _cron_field_matches(field: str, value: int) -> bool:
+    if field == "*":
+        return True
+    if field.startswith("*/"):
+        return value % int(field[2:]) == 0
+    if "," in field:
+        return any(_cron_field_matches(part.strip(), value) for part in field.split(","))
+    if "-" in field:
+        start, end = field.split("-", 1)
+        return int(start) <= value <= int(end)
+    return value == int(field)
+
+#判断时间段
+def cron_matches(cron_expr: str, moment: datetime) -> bool:
+    fields = cron_expr.strip().split()
+    if len(fields) != 5:
+        return False
+    
+    minute, hour, day, month, weekday = fields
+    cron_weekday = (moment.weekday() + 1) % 7
+    if not (
+        _cron_field_matches(minute, moment.minute)
+        and _cron_field_matches(hour, moment.hour)
+        and _cron_field_matches(month, moment.month)
+    ):
+        return False
+    
+    day_matches = _cron_field_matches(day, moment.day)
+    weekday_matches = _cron_field_matches(weekday, cron_weekday)
+    if day == "*" and weekday == "*":
+        return True
+    if day == "*":
+        return weekday_matches
+    if weekday == "*":
+        return day_matches
+    return day_matches or weekday_matches
+
+#判断时间段(起止)是否正确
+def _validate_cron_field(field: str, minimum: int, maximum: int) -> str | None:
+    if field == "*":
+        return None
+    if field.startswith("*/"):
+        step = field[2:]
+        if not step.isdigit() or int(step) <= 0:
+            return f"Invalid step: {field}"
+        return None
+    if "," in field:
+        for part in field.split(","):
+            err = _validate_cron_field(part.strip(), minimum, maximum)
+            if err:
+                return err
+        return None
+    if "-" in field:
+        start, end = field.split("-", 1)
+        if not start.isdigit() or not end.isdigit():
+            return f"Invalid range: {field}"
+        start_value, end_value = int(start), int(end)
+        if start_value > end_value:
+            return f"Range start is greater than end: {field}"
+        if start_value < minimum or end_value > maximum:
+            return f"Range {field} is outside [{minimum} - {maximum}]"
+        return None
+    if not field.isdigit():
+        return f"Invalid field: {field}"
+    value = int(field)
+    if value < minimum or value > maximum:
+        return f"Value {value} is ouside [{minimum} - {maximum}]"
+    return None
+
+#判断时间戳是否正确
+def validate_cron(cron_expr: str) -> str | None:
+    fields = cron_expr.strip().split()
+    if len(fields) != 5:
+        return f"Expected 5 fields, got {len(fields)}"
+    
+    field_rules = [
+        ("minute", 0, 59),
+        ("hour", 0, 23),
+        ("day-of-month", 1, 31),
+        ("month", 1, 12),
+        ("day-of-week", 0, 6),
+    ]
+    for field, (name, minimum, maximum) in zip(fields, field_rules):
+        err = _validate_cron_field(field, minimum, maximum)
+        if err:
+            return f"{name}: {err}"
+    return None
+
+#长期定时任务
+def save_durable_jobs():
+    with cron_lock:
+        payload = [
+            asdict(job)
+            for job in scheduled_jobs.values()
+            if job.durable
+        ]
+        temporary = DURABLE_PATH.with_name(
+            f"{DURABLE_PATH.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            os.replace(temporary, DURABLE_PATH)
+        finally:
+            temporary.unlink(missing_ok=True)
+            
+def load_durable_jobs():
+    if not DURABLE_PATH.exists():
+        return
+    try:
+        payload = json.loads(DURABLE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(payload, list):
+            raise ValueError("Expected a JSON list")
+    except (OSError, ValueError, json.JSONDecodeError) as e:
+        print(f"  [Schedule] could not load {DURABLE_PATH.name}: {e}")
+        return
+    
+    loaded = 0
+    with cron_lock:
+        for item in payload:
+            try:
+                job = CronJob(**item)
+                error = validate_cron(job.cron)
+                if error:
+                    raise ValueError(error)
+                if not job.id.startswith("cron_"):
+                    raise ValueError(f"Invalid job ID")
+                if not job.prompt.strip():
+                    raise ValueError(f"Invalid prompt: empty")
+            except (ValueError, TypeError) as e:
+                print(f"  [Schedule] skipped invalid saved job: {e}")
+                continue
+            scheduled_jobs[job.id] = job
+            if job.pending_delivery:
+                cron_queue.append(job)
+            loaded += 1
+    if loaded:
+        print(f"  [Schedule] loaded {loaded} job(s)")
+
+#新Schedule ID
+def new_cron_id() -> str:
+    for _ in range(100):
+        job_id = f"cron_{secrets.token_hex(4)}"
+        if job_id not in scheduled_jobs:
+            return job_id
+    raise RuntimeError(f"Could not allocate a cron job ID")
+
+#排班（创建Schedule任务）
+def schedule_job(cron: str, prompt: str, recurring: bool = True, durable: bool = True) -> CronJob | str:
+    err = validate_cron(cron)
+    if err:
+        return err
+    if not prompt.strip():
+        return "Prompt cannot be empty"
+    
+    with cron_lock:
+        job = CronJob(
+            id=new_cron_id(),
+            cron=cron,
+            prompt=prompt,
+            recurring=recurring,
+            durable=durable,
+        )
+        scheduled_jobs[job.id] = job
+        try:
+            if durable:
+                save_durable_jobs()
+        except Exception:
+            scheduled_jobs.pop(job.id, None)
+            raise
+    print(f"  [Schedule] scheduled job: {job.id}: {cron} -> {prompt[:60]}")
+    return job
+
+#取消Schedule任务
+def cancel_job(job_id: str) -> str:
+    with cron_lock:
+        job = scheduled_jobs.get(job_id)
+        if job is None:
+            return f"Job {job_id} not found"
+        
+        previous_queue = list(cron_queue)
+        scheduled_jobs.pop(job_id)
+        cron_queue[:] = [queued for queued in cron_queue if queued.id != job_id]
+        try:
+            if job.durable:
+                save_durable_jobs()
+        except Exception:
+            scheduled_jobs[job_id] = job
+            cron_queue[:] = previous_queue
+            raise
+    print(f"  [Schedule] canceled job: {job_id}]")
+    return f"Canceled {job_id}"
+
+#排队Schedule任务
+def _enqueue_due_job(job: CronJob, minute_marker: str | None = None):
+    old_pending = job.pending_delivery
+    old_last_fired = job.last_fired
+    job.pending_delivery = True
+    if minute_marker is not None:
+        job.last_fired = minute_marker
+    try:
+        if job.durable:
+            save_durable_jobs()
+    except Exception:
+        job.pending_delivery = old_pending
+        job.last_fired = old_last_fired
+        raise
+    cron_queue.append(job)
+
+#拉取到期的任务到队里
+def poll_due_jobs(moment: datetime):
+    minute_marker = moment.strftime("%Y-%m-%d %H:%M")
+    with cron_lock:
+        for job in list(scheduled_jobs.values()):
+            try:
+                if job.pending_delivery or job.last_fired == minute_marker:
+                    continue
+                if cron_matches(job.cron, moment):
+                    _enqueue_due_job(job, minute_marker)
+                    print(f"  [Schedule] due: {job.id}: {job.prompt[:60]}")
+            except Exception as e:
+                print(f"  [Schedule] failed to enqueue: {job.id}: {e}")
+
+#把Schedule的任务开始进行，同时清空队列
+def consume_cron_queue() -> list[CronJob]:
+    with cron_lock:
+        jobs = list(cron_queue)
+        cron_queue.clear()
+    return jobs
+
+#确认模型收到后把任务重置或删除
+def acknowledge_cron_jobs(jobs: list[CronJob]):
+    changed: list[tuple[CronJob, bool]] = []
+    removed: list[CronJob] = []
+    with cron_lock:
+        for delivered in jobs:
+            current = scheduled_jobs.get(delivered.id)
+            if current is None:
+                continue
+            changed.append((current, current.pending_delivery))
+            if current.recurring:
+                current.pending_delivery = False
+            else:
+                removed.append(current)
+                scheduled_jobs.pop(current.id)
+                
+        try:
+            if any(job.durable for job, _ in changed):
+                save_durable_jobs()
+        except Exception:
+            for job in removed:
+                scheduled_jobs[job.id] = job
+            for job, pending in changed:
+                job.pending_delivery = pending
+            queued_ids = {job.id for job in cron_queue}
+            for job, _ in changed:
+                if job.id not in queued_ids:
+                    cron_queue.append(job)
+            raise
+
+#恢复投递状态
+def restore_cron_jobs(jobs: list[CronJob]):
+    with cron_lock:
+        queued_ids = {job.id for job in cron_queue}
+        for delivered in jobs:
+            current = scheduled_jobs.get(delivered.id)
+            if current is None:
+                continue
+            current.pending_delivery = True
+            if current.id not in queued_ids:
+                cron_queue.append(current)
+                queued_ids.add(current.id)
+                
+def has_cron_queue() -> bool:
+    with cron_lock:
+        return bool(cron_queue)
+
+def run_schedule_cron(cron: str, prompt: str, recurring: bool = True, durable: bool = True) -> str:
+    result = schedule_job(cron, prompt, recurring, durable)
+    if isinstance(result, str):
+        return f"Error: {result}"
+    return f"Scheduled {result.id}: {cron} -> {prompt}"
+
+#判断是否为单次任务并进入队列
+def run_list_crons() -> str:
+    with cron_lock:
+        jobs = list(scheduled_jobs.values())
+    if not jobs:
+        return f"No scheduled jobs."
+    
+    lines = []
+    for job in jobs:
+        frequency = "recurring" if job.recurring else "one-shot"
+        storage = "durable" if job.durable else "session"
+        lines.append(
+            f"{job.id}: {job.cron} -> {job.prompt[:60]}"
+            f" [{frequency}, {storage}]"
+        )
+    return "\n".join(lines)
+
+def run_cancel_cron(job_id: str) -> str:
+    return cancel_job(job_id)
+
+#TOOLS更新
+CRON_TOOLS = [
+    {"name": "schedule_cron",
+     "description": "Schedule a prompt with a 5-field cron expression.",
+     "input_schema": {"type": "object",
+                      "properties": {
+                          "cron": {"type": "string"},
+                          "prompt": {"type": "string"},
+                          "recurring": {"type": "boolean"},
+                          "durable": {"type": "boolean"}},
+                      "required": ["cron", "prompt"]}},
+    {"name": "list_crons", "description": "List scheduled cron jobs.",
+     "input_schema": {"type": "object", "properties": {}, "required": []}},
+    {"name": "cancel_cron", "description": "Cancel a cron job by ID.",
+     "input_schema": {"type": "object",
+                      "properties": {"job_id": {"type": "string"}},
+                      "required": ["job_id"]}},
+]
+CRON_HANDLERS = {
+    "schedule_cron": run_schedule_cron,
+    "list_crons": run_list_crons,
+    "cancel_cron": run_cancel_cron,
+}
 
 #工具执行在这里
 def call_tool(block, handlers: dict) -> str:
@@ -1445,6 +1796,21 @@ def execute_tool(block, handlers: dict) -> str:
        
     trigger_hook("PostToolUse", block, output)
     return str(output)
+
+#后台Schedule所需要的runtime
+RUNTIME_STOP = threading.Event()
+runtime_threads: list[threading.Thread] = []
+runtime_started = False
+runtime_lock = threading.Lock()
+agent_lock = threading.Lock()
+
+#现在每个会话的历史单独存放了
+session_history: list = []
+
+#后台任务有自己的小loop
+def cron_scheduler_loop(stop_event: threading.Event = RUNTIME_STOP):
+    while not stop_event.wait(1.0):
+        poll_due_jobs(datetime.now())
 
 #上下文压缩
 class ContextCompactor:
@@ -1805,29 +2171,36 @@ SUB_AGENT_TOOL = {
 }
 
 #现在的总工具集
-TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, *SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS]
+TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, *SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS, *CRON_TOOLS]
 TOOL_HANDLERS = {**BASE_HANDLERS, 
                  "sub_agent": run_subagent,
                  "load_skill": SKILL_LOADER.load,
-                 **TASK_HANDLERS
+                 **TASK_HANDLERS,
+                 **CRON_HANDLERS
                  }
 
 #The Loop (CORE)
 def agent_loop(messages: list, active_request: str):
+    #Schedule任务
+    fired = consume_cron_queue()
+    scheduled_start = len(messages)
+    for job in fired:
+        messages.append({"role": "user", "content": f"[Scheduled] {job.prompt}"})
+        print(f"  \033[36m[Scheduled] {job.id} {job.prompt[:60]}\033[0m")
+    waiting_for_ack = list(fired)
+    
     relevant_memories = MEMORY.load_memories(messages)
     reactive_retries = 0
     rounds_since_todo = 0
     SYSTEM = build_system_prompt(relevant_memories)
+    
     while True:
         messages[:] = COMPACTOR.prepare(messages, active_request)
         inject_background_results(messages)
         try:
             response = client.messages.create(
-                model=MODEL, 
-                system=SYSTEM, 
-                messages=messages,
-                tools=TOOLS, 
-                max_tokens=8000
+                model=MODEL, system=SYSTEM, messages=messages,
+                tools=TOOLS, max_tokens=8000
             )
             reactive_retries = 0
         except Exception as e:
@@ -1838,10 +2211,20 @@ def agent_loop(messages: list, active_request: str):
                 messages[:] = COMPACTOR.reactive_compact(messages, active_request)
                 reactive_retries += 1
                 continue
+            if waiting_for_ack:
+                del messages[scheduled_start:]
+                restore_cron_jobs(waiting_for_ack)
             raise
 
         #本次的回复，可能是工具调用请求，在下面进行判断是否执行
         messages.append({"role": "assistant", "content": response.content})
+
+        if waiting_for_ack:
+            try:
+                acknowledge_cron_jobs(waiting_for_ack)
+            except Exception as e:
+                print(f"  [Schedule] acknowledgement failed: {e}")
+            waiting_for_ack = []
 
         #在这里进行loop的核心判断
         tool_calls = [
@@ -1880,25 +2263,95 @@ def agent_loop(messages: list, active_request: str):
         if compact_requested:
             messages[:] = COMPACTOR.compact_history(messages, active_request)
 
+#打印输出
+def print_latest_assistant_text(messages: list):
+    for message in reversed(messages):
+        if message.get("role") != "assistant":
+            continue
+        content = message.get("content", "")
+        if isinstance(content, str):
+            print(content)
+        else:
+            for block in content:
+                if getattr(block, "type", None) == "text":
+                    print(block.text)
+                elif isinstance(block, dict) and block.get("type") == "text":
+                    print(block.get("text", ""))
+        return
+
+#现在用户的请求在这里被发出
+def run_agent_turn_locked(user_query: str | None = None):
+    if user_query is not None:
+        trigger_hook("UserPromptSubmit", user_query)
+        session_history.append({"role": "user", "content": user_query})
+        active = user_query
+    else:
+        active = "[Scheduled]"
+    agent_loop(session_history, active)
+    print_latest_assistant_text(session_history)
+    print()
+
+def queue_processor_loop(stop_event: threading.Event = RUNTIME_STOP):
+    while not stop_event.wait(0.2):
+        if not has_cron_queue() or not agent_lock.acquire(blocking=False):
+            continue
+        try:
+            if has_cron_queue():
+                run_agent_turn_locked()
+        finally:
+            agent_lock.release()
+
+#开始一个线程
+def start_runtime_threads():
+    global runtime_started
+    with runtime_lock:
+        if runtime_started:
+            return
+        load_durable_jobs()
+        RUNTIME_STOP.clear()
+        runtime_threads.extend(
+            [
+                threading.Thread(
+                    target=cron_scheduler_loop,
+                    name="cron-scheduler",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=queue_processor_loop,
+                    name="cron-queue-processor",
+                    daemon=True,
+                ),
+            ]
+        )
+        for thread in runtime_threads:
+            thread.start()
+        runtime_started = True
+
+#停止一个线程
+def stop_runtime_threads():
+    global runtime_started
+    with runtime_lock:
+        if not runtime_started:
+            return
+        RUNTIME_STOP.set()
+        for thread in runtime_threads:
+            thread.join(timeout=1)
+        runtime_threads.clear()
+        runtime_started = False
+
 #程序入口
 if __name__ == "__main__":
     print("Enter a question, press Enter to send.")
-
-    history = [] #会话历史
-    while True:
-        try:    #输入框
-            query = input("> ")
-        except(EOFError, KeyboardInterrupt):
-            break
-        if query.strip().lower() in ("exit", "quit"):
-            break
-        #在这里把用户的第一句话注入
-        trigger_hook("UserPromptSubmit", query)
-        history.append({"role": "user", "content": query})
-        #开始循环
-        agent_loop(history, query)
-        #循环完成之后把输出信息输出
-        for block in history[-1]["content"]:
-            if getattr(block, "type", None) == "text":  #这里判断block的type类型，若为text就输出
-                print(block.text)
-        print()     #换个行
+    start_runtime_threads()
+    try:
+        while True:
+            try:    #输入框
+                query = input("> ")
+            except(EOFError, KeyboardInterrupt):
+                break
+            if query.strip().lower() in ("exit", "quit"):
+                break
+            with agent_lock:
+                run_agent_turn_locked(query)
+    finally:
+        stop_runtime_threads()
