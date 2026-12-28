@@ -5,7 +5,7 @@ import json         #todolist
 import ast          #todolist
 import uuid         #上下文压缩新增
 import glob         #上下文压缩新增
-import secrets
+import secrets      #后台任务
 import yaml         #skills system
 import atexit       #后台任务
 import signal       #后台任务
@@ -14,6 +14,8 @@ import time         #后台任务
 from datetime import datetime #定时任务
 from dataclasses import asdict, dataclass #Task系统新增
 from pathlib import Path #创建工具时用这个path更顺手，下面还有一层作用
+from contextlib import contextmanager #多Agent协同
+import portalocker #多Agent协同
 
 try:    # 启用行编辑（方向键、历史），并修 macOS 下 UTF-8 退格问题
     import readline
@@ -38,7 +40,7 @@ MEMORY_INDEX = MEMORY_DIR / "MEMORY.md"
 SKILLS_DIR = WORKDIR / "skills"
 TRANSCRIPT_DIR = WORKDIR / ".transcripts"   #Compact内容
 TOOL_RESULTS_DIR = WORKDIR / ".task_outputs" / "tool-results"
-DURABLE_PATH = WORKDIR / ".scheduled_tasks.json"
+DURABLE_PATH = WORKDIR / ".scheduled_tasks.json"    #持久化Schedule任务目录
 client = Anthropic(base_url=os.getenv("ANTHROPIC_BASE_URL")) #定义api提供者，方便下文调用
 MODEL = os.environ["MODEL_ID"]      #定义模型名
 
@@ -48,6 +50,173 @@ ENVIRONMENT_PROMPT = ( #环境提示词：windows系统用cmd，其它系统用b
     if os.name == "nt" #获取系统类型
     else "Unix-like: the bash tool runs the system shell"
 )
+
+#Agent Team协作系统
+
+#Task系统(整合)
+
+TASKS_DIR = WORKDIR / ".tasks"
+TASKS_ROOT = TASKS_DIR.resolve()
+TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
+task_lock = threading.RLock()
+TASK_LOCK_PATH = TASKS_DIR / ".lock"
+_task_store_state = threading.local()
+
+#一个手下一次领取一个任务，在自己的工作树执行
+teammate_assignments: dict[str, dict[str, object]] = {}
+assignment_versions: dict[str, int] = {}
+
+@contextmanager
+def task_store_lock():
+    with task_lock:
+        depth = getattr(_task_store_state, "depth", 0)
+        if depth == 0:
+            TASKS_DIR.mkdir(parents=True, exist_ok=True)
+            handle = TASK_LOCK_PATH.open("a+", encoding="utf-8")
+            portalocker.lock(handle, portalocker.LOCK_EX)
+            _task_store_state.handle = handle
+        _task_store_state.depth = depth + 1
+        try:
+            yield
+        finally:
+            _task_store_state.depth -= 1
+            if _task_store_state.depth == 0:
+                handle = _task_store_state.handle
+                portalocker.unlock(handle)
+                handle.close()
+                del _task_store_state.handle
+
+def advance_assignment_version(owner: str):
+    with task_lock:
+        assignment_versions[owner] = assignment_versions.get(owner, 0) + 1
+        gates = globals().get("plan_gates")
+        request_ids = globals().get("plan_request_ids")
+        team = globals().get("team_lock")
+        if team is not None:
+            team.acquire()
+        try:
+            if (isinstance(gates, dict) and owner in gates and gates[owner] != "not_required"):
+                gates[owner] = "required"
+            if isinstance(request_ids, dict):
+                request_ids.pop(owner, None)
+        finally:
+            if team is not None:
+                team.release()
+
+@dataclass
+class Task:
+    id: str
+    subject: str
+    description: str
+    status: str
+    owner: str | None
+    blockedBy: list[str]
+    worktree: str | None = None
+
+def _task_path(task_id: str) -> Path:
+    if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
+        raise ValueError(f"Invalid task ID: {task_id!r}")
+    path = (TASKS_DIR / f"{task_id}.json").resolve()
+    if (not TASKS_ROOT.is_relative_to(WORKDIR.resolve())) or (not path.is_relative_to(TASKS_ROOT)):
+        raise ValueError(f"Invalid task ID: {task_id!r}")
+    return path
+
+def create_task(subject: str, description: str = "") -> Task:
+    subject = subject.strip()
+    if not subject:
+        raise ValueError("Task subject cannot be empty")
+    with task_store_lock():
+        for _ in range(100):
+            task = Task(
+                id=f"task{secrets.token_hex(4)}",
+                subject=subject,
+                description=description,
+                status="pending",
+                owner=None,
+                blockedBy=[],
+            )
+            try:
+                with _task_path(task.id).open("x", encoding="utf-8") as handle:
+                    json.dump(asdict(task), handle, indent=2)
+                return task
+            except FileExistsError:
+                continue
+    raise RuntimeError("Could not allocate a unique task ID")
+
+def save_task(task: Task):
+    with task_store_lock():
+        path = _task_path(task.id)
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            temporary.write_text(
+                json.dumps(asdict(task), indent=2), encoding="utf-8"
+            )
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+            
+def load_task(task_id: str) -> Task:
+    with task_lock:
+        data = json.loads(_task_path(task_id).read_text(encoding="utf-8"))
+        task = Task(**data)
+        if task.id != task_id:
+            raise ValueError(f"Task file ID does not match {task_id}")
+        if task.status not in {"pending", "in_progress", "completed"}:
+            raise ValueError(f"Task file status is invalid")
+        return task
+
+def _task_depends_on(task_id: str, target_id: str) -> bool:
+    pending = [task_id]
+    visited = set()
+    while pending:
+        current = pending.pop()
+        if current == target_id:
+            return True
+        if current in visited:
+            continue
+        visited.add(current)
+        pending.extend(load_task(current).blockedBy)
+    return False
+
+def update_task(task_id: str, addBlockedBy: list[str]) -> Task:
+    if not isinstance(addBlockedBy, list):
+        raise ValueError("addBlockBy must be a list of task IDs")
+    
+    with task_store_lock():
+        task = load_task(task_id)
+        if task.status != "pending" or task.owner is not None:
+            raise ValueError(
+                f"Task {task_id} dependencies can only be updated while "
+                "pending and unowned"
+            )
+        
+        dependencies = list(dict.fromkeys(addBlockedBy))
+        for dependency in dependencies:
+            if dependency == task_id:
+                raise ValueError(f"Task cannot depend on itself")
+            if not _task_path(dependency).is_file():
+                raise ValueError(f"Dependency {dependency!r} does not exist")
+            if dependency not in task.blockedBy and _task_depends_on(
+                dependency, task.id
+            ):
+                raise ValueError(f"Dependency cycle detected: {task_id} -> {dependency}")
+            
+        task.blockedBy.extend(
+            dependency for dependency in dependencies
+            if dependency not in task.blockedBy
+        )
+        save_task(task)
+        return task
+
+def list_tasks() -> list[Task]:
+    with task_lock:
+        if not TASKS_DIR.exists():
+            return []
+        if not TASKS_ROOT.is_relative_to(WORKDIR.resolve()):
+            raise ValueError("Tasks directory escapes workspace")
+        return [load_task(path.stem) for path in sorted(TASKS_DIR.glob("task_*.json"))]
 
 #MEMORY系统
 MEMORY_TYPES = ("user",     #用户的长期偏好、习惯、背景
@@ -895,255 +1064,6 @@ def run_todo_write(todos: list | str) -> str:
         print(f"\n\033[33m## Current Tasks\033[0m\n{output}")
         return output
 
-#Task系统
-#和7odo不同，这个是跨会话的，能落盘的，即使关闭还保存的任务系统
-
-#此处有一个新增的特色，叫做依赖
-#依赖就是当任务A完成之后任务B才可以开始并完成
-#设计这个依赖是因为如果我们要先买饭再吃饭，买饭就是吃饭的依赖
-#如上，我们为了不串Task，设计一个依赖系统
-
-TASK_DIR = WORKDIR / ".tasks"
-#构建Task ID的字符，使下面能生成ID
-TASK_ID_PATTERN = re.compile(r"^task_[0-9a-f]{8}$")
-
-@dataclass
-class Task:
-    id: str
-    subject: str
-    description: str
-    status: str
-    owner: str | None
-    blockedBy: list[str]
-
-class TaskStore:
-    def __init__(self, directory: Path):
-        self.directory = directory
-
-    #初始化路径，没有.task时创建，同时防止越界
-    def _root(self, create: bool = False) -> Path:
-        if create:
-            self.directory.mkdir(parents=True, exist_ok=True)
-        root = self.directory.resolve()
-        if not root.is_relative_to(WORKDIR.resolve()):
-            raise ValueError("Task store escapes the workspace")
-        return root
-
-    #判ID有效性，最后给出一个路径
-    def _path(self, task_id: str, create_root: bool = False) -> Path:
-        if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
-            raise ValueError(f"Invalid task ID: {task_id!r}")
-        root = self._root(create=create_root)
-        path = (root / f"{task_id}.json").resolve()
-        if not path.is_relative_to(root):
-            raise ValueError(f"Invalid task ID: {task_id!r}")
-        return path
-
-    def exists(self, task_id: str) -> bool:
-        return self._path(task_id).is_file()
-
-    #创建Task
-    def create(self, subject: str, description: str = "") -> Task:
-        subject = subject.strip()
-        if not subject:
-            raise ValueError("Task subject cannot be empty")
-        
-        self._root(create = True)
-        for _ in range(100):
-            task = Task(
-                id = f"task_{secrets.token_hex(4)}",
-                subject = subject,
-                description = description,
-                status = "pending",
-                owner = None,
-                blockedBy = [],
-            )
-            try:
-                with self._path(task.id, create_root=True).open("x", encoding="utf-8") as handle:
-                    json.dump(asdict(task), handle, indent=2)
-                return task
-            except FileExistsError:
-                continue
-        raise RuntimeError("Could not allocate a unique task ID")
-
-    #看task_id能不能找到最终依赖target_id
-    def _depends_on(self, task_id: str, target_id: str) -> bool:
-        pending = [task_id]
-        visited = set()
-        while pending:
-            current = pending.pop()
-            if current == target_id:
-                return True
-            if current in visited:
-                continue
-            visited.add(current)
-            pending.extend(self.load(current).blockedBy)
-        return False
-    
-    #更新依赖
-    def update_dependencies(self, task_id: str, add_blocked_by: list[str]) -> Task:
-        if not isinstance(add_blocked_by, list):
-            raise ValueError("addBlockedBy must be a list of task IDs")
-        
-        task = self.load(task_id)
-        if task.status != "pending" or task.owner is not None:
-            raise ValueError(
-                f"Task {task_id} dependencies can only be updated while "
-                "pending and unowned"
-            )
-        
-        dependencies = list(dict.fromkeys(add_blocked_by))
-        for dependency in dependencies:
-            if dependency == task_id:
-                raise ValueError("Task cannot depend on itself")
-            if not self.exists(dependency):
-                raise ValueError(f"Dependency not found: {dependency}")
-            if dependency not in task.blockedBy and self._depends_on(dependency, task_id):
-                raise ValueError(f"Dependency cycle detected: {task_id} -> {dependency}")
-        
-        task.blockedBy.extend(
-            dependency for dependency in dependencies
-            if dependency not in task.blockedBy
-        )
-        self.save(task)
-        return task
-
-    #写进json
-    def save(self, task: Task) -> None:
-        self._path(task.id, create_root=True).write_text(
-            json.dumps(asdict(task), indent=2),
-            encoding="utf-8"
-        )
-
-    #读取json
-    def load(self, task_id: str) -> Task:
-        data = json.loads(self._path(task_id).read_text(encoding="utf-8"))
-        task = Task(**data)
-        if task.id != task_id:
-            raise ValueError(f"Task file ID does not match {task_id}")
-        if task.status not in ("pending", "in_progress", "completed"):
-            raise ValueError(f"Invalid task status: {task.status}")
-        return task
-
-    #返回所有json的文件名（相当于目录了）
-    def list(self) -> list[Task]:
-        if not self.directory.exists():
-            return []
-        root = self._root()
-        return[self.load(path.stem)
-                for path in sorted(root.glob("task_*.json"))]
-
-TASKS = TaskStore(TASK_DIR)
-
-#把python对象化为字符串
-def get_task(task_id: str) -> str:
-    return json.dumps(asdict(TASKS.load(task_id)), indent=2)
-
-#未完成的依赖
-def incomplete_dependencies(task: Task) -> list[str]:
-    incomplete = []
-    for dependency in task.blockedBy:
-        try:
-            if TASKS.load(dependency).status != "completed":
-                incomplete.append(dependency)
-        except (FileNotFoundError, ValueError):
-            incomplete.append(dependency)
-    return incomplete
-
-def can_start(task_id: str) -> bool:
-    return not incomplete_dependencies(TASKS.load(task_id))
-
-#Claim的设计：
-#防止多Agent协作时任务抢着做，就是让任务被一些Agent各自认领
-def claim_task(task_id: str, owner: str = "agent") -> str:
-    tasks = TASKS.load(task_id)
-
-    if tasks.status != "pending":
-        return f"Task {task_id} is {tasks.status}, cannot claim"
-    dependencies = incomplete_dependencies(tasks)
-    if dependencies:
-        return f"Blocked by: {dependencies}"
-    
-    tasks.owner = owner
-    tasks.status = "in_progress"
-    TASKS.save(tasks)
-    print(f"  [claim] {tasks.subject} -> in_progress (owner: {owner})")
-    return f"Claimed {tasks.id} ({tasks.subject})"
-
-#任务完成信息
-def complete_task(task_id: str, owner: str = "agent") -> str:
-    task = TASKS.load(task_id)
-    if task.status != "in_progress":
-        return f"Task {task_id} is {task.status}, cannot complete"
-    if task.owner != owner:
-        return f"Task {task_id} is owned by {task.owner}, not {owner}"
-
-    ready_before = {
-        candidate.id
-        for candidate in TASKS.list()
-        if candidate.status == "pending"
-        and candidate.blockedBy
-        and can_start(candidate.id)
-    }
-    task.status = "completed"
-    TASKS.save(task)
-    unblocked = [candidate.subject for candidate in TASKS.list()
-                 if candidate.status == "pending"
-                 and candidate.blockedBy
-                 and candidate.id not in ready_before
-                 and can_start(candidate.id)]
-    print(f"  [complete] {task.subject}")
-    message = f"Complete {task.id} ({task.subject})"
-    if unblocked:
-        message += f"\nUnblocked: {', '.join(unblocked)}"
-        print(f"  [unblocked] {', '.join(unblocked)}")
-    return message
-
-#给Task系统的工具：
-#看函数名就知道干什么
-
-def run_create_task(subject: str, description: str = "") -> str:
-    task = TASKS.create(subject, description)
-    print(f"  [create] {task.subject}")
-    return f"Created {task.id}: {task.subject}"
-
-def run_update_task(task_id: str, addBlockedBy: list[str]) -> str:
-    task = TASKS.update_dependencies(task_id, addBlockedBy)
-    dependencies = ", ".join(task.blockedBy) or "(none)"
-    print(f"  [update] {task.subject} blockedBy: {dependencies}")
-    return f"Updated {task.id} blockedBy: {dependencies}"
-
-def run_list_tasks() -> str:
-    tasks = TASKS.list()
-    if not tasks:
-        return "No tasks. Use create_task to add some."
-    lines = []
-    for task in tasks:
-        marker = {
-            "pending": "[ ]",
-            "in_progress": "[~]",
-            "completed": "[v]",
-        }.get(task.status, "[?]")
-        dependencies = (
-            f" (blockedBy: {', '.join(task.blockedBy)})"
-            if task.blockedBy else ""
-        )
-        owner = f" [{task.owner}]" if task.owner else ""
-        lines.append(
-            f"{marker} {task.id}: {task.subject} "
-            f"[{task.status}]{owner}{dependencies}"
-        )
-    return "\n".join(lines)
-
-def run_get_task(task_id: str) -> str:
-    return get_task(task_id)
-
-def run_claim_task(task_id: str) -> str:
-    return claim_task(task_id, owner="agent")
-
-def run_complete_task(task_id: str) -> str:
-    return complete_task(task_id, owner="agent")
-
 #现在是base tools了，因为subagent不需要task和skills
 BASE_TOOLS = [#这个也是输入给模型的，告诉它有什么工具可以用
     {"name": "bash", "description": "Run a shell command. Set run_in_background to true only for independent Bash commands.",
@@ -1189,14 +1109,6 @@ TASK_TOOLS = [
 BASE_HANDLERS = {
     "bash": run_bash, "read_file": run_read, "write_file": run_write,
     "edit_file": run_edit, "glob": run_glob, "todo_write": run_todo_write,
-}
-TASK_HANDLERS = {
-    "create_task": run_create_task,
-    "update_task": run_update_task,
-    "list_tasks": run_list_tasks,
-    "get_task": run_get_task,
-    "claim_task": run_claim_task,
-    "complete_task": run_complete_task,
 }
 
 #Hooks系统，相当于对纯净loop的插件
@@ -1767,7 +1679,7 @@ CRON_HANDLERS = {
     "cancel_cron": run_cancel_cron,
 }
 
-#工具执行在这里
+#工具执行
 def call_tool(block, handlers: dict) -> str:
     handler = handlers.get(block.name)
     try:
@@ -2175,7 +2087,6 @@ TOOLS = [*BASE_TOOLS, SUB_AGENT_TOOL, *SKILL_TOOL, COMPACT_TOOL, *TASK_TOOLS, *C
 TOOL_HANDLERS = {**BASE_HANDLERS, 
                  "sub_agent": run_subagent,
                  "load_skill": SKILL_LOADER.load,
-                 **TASK_HANDLERS,
                  **CRON_HANDLERS
                  }
 
