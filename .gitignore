@@ -1,6 +1,7 @@
 /.env
-/.idea
+/.idea/
 /.editorconfig
-/PLAYGROUND
-/.vscode
+/PLAYGROUND/
+/.vscode/
 __pycache__/core.cpython-313.pyc
+/.memory/
